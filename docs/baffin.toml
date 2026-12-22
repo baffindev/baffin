@@ -1,0 +1,8 @@
+title = "Baffin"
+base_url = "https://baffindev.github.io/baffin"
+description = "Fast, simple static site generator written in baf."
+language = "en"
+paginate = 50
+taxonomies = ["tags"]
+rss = true
+sitemap = true

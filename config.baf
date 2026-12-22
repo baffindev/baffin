@@ -1,0 +1,230 @@
+import (
+	"encoding/toml"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+)
+
+pub type ConfigFile struct {
+	pub title       str
+	pub base_url    str
+	pub description str
+	pub language    str
+	pub content     str
+	pub templates   str
+	@toml.Field{name: "static"}
+	pub static_dir  str
+	@toml.Field{name: "data"}
+	pub data_dir    str
+	pub out         str
+	pub taxonomies  []str
+	pub paginate    i64
+	pub static_mode str
+	pub rss         bool
+	pub sitemap     bool
+	@toml.Field{skip: true}
+	pub has_rss     bool
+	@toml.Field{skip: true}
+	pub has_sitemap bool
+}
+
+pub type Config struct {
+	pub site_root    str
+	pub title        str
+	pub base_url     str
+	pub description  str
+	pub language     str
+	pub content      str
+	pub templates    str
+	pub static_dir   str
+	pub data_dir     str
+	pub out          str
+	pub cache_dir    str
+	pub taxonomies   []str
+	pub paginate     i64
+	pub copy_static  bool
+	pub drafts       bool
+	pub clean        bool
+	pub stats        bool
+	pub search_index bool
+	pub rss          bool
+	pub sitemap      bool
+	pub workers      i64
+	pub port         i64
+	pub write_disk   bool
+	pub live_reload  bool
+	pub raw_toml     str
+}
+
+pub fn default_config(root str) Config {
+	clean_root := filepath.clean(root)
+	if clean_root == "" {
+		clean_root = "."
+	}
+	return Config{
+		site_root: clean_root,
+		title: "Baffin Site",
+		base_url: "",
+		description: "",
+		language: "en",
+		content: "content",
+		templates: "templates",
+		static_dir: "static",
+		data_dir: "data",
+		out: "public",
+		cache_dir: ".baffin",
+		taxonomies: []str{"tags"},
+		paginate: 20,
+		copy_static: false,
+		rss: true,
+		sitemap: true,
+		workers: detect_cpus(),
+		port: 1313,
+	}
+}
+
+pub fn load_config(root str) (Config, error) {
+	cfg := default_config(root)
+	cfg_path := filepath.join(cfg.site_root, "baffin.toml")
+	raw, err := os.read_file(cfg_path)
+	if err != nil {
+		if os.exists(cfg_path) {
+			return cfg, err
+		}
+		return cfg, nil
+	}
+	raw_str := str(raw)
+	cfg.raw_toml = raw_str
+
+	var parsed ConfigFile
+	parsed.rss = true
+	parsed.sitemap = true
+	try toml.unmarshal_string(raw_str, &parsed)
+
+	if parsed.title != "" {
+		cfg.title = parsed.title
+	}
+	if parsed.base_url != "" {
+		cfg.base_url = strings.trim_suffix(strings.trim_space(parsed.base_url), "/")
+	}
+	if parsed.description != "" {
+		cfg.description = parsed.description
+	}
+	if parsed.language != "" {
+		cfg.language = parsed.language
+	}
+	if parsed.content != "" {
+		cfg.content = parsed.content
+	}
+	if parsed.templates != "" {
+		cfg.templates = parsed.templates
+	}
+	if parsed.static_dir != "" {
+		cfg.static_dir = parsed.static_dir
+	}
+	if parsed.data_dir != "" {
+		cfg.data_dir = parsed.data_dir
+	}
+	if parsed.out != "" {
+		cfg.out = parsed.out
+	}
+	if len(parsed.taxonomies) > 0 {
+		cfg.taxonomies = parsed.taxonomies
+	}
+	if parsed.paginate > 0 {
+		cfg.paginate = parsed.paginate
+	}
+	if parsed.static_mode == "copy" {
+		cfg.copy_static = true
+	} else if parsed.static_mode == "hardlink" {
+		cfg.copy_static = false
+	}
+	cfg.rss = parsed.rss
+	cfg.sitemap = parsed.sitemap
+	return cfg, nil
+}
+
+pub fn (c *Config) abs_path(rel str) str {
+	if filepath.is_abs(rel) {
+		return rel
+	}
+	return filepath.join(c.site_root, rel)
+}
+
+pub fn (c *Config) content_path() str {
+	return c.abs_path(c.content)
+}
+
+pub fn (c *Config) templates_path() str {
+	return c.abs_path(c.templates)
+}
+
+pub fn (c *Config) static_path() str {
+	return c.abs_path(c.static_dir)
+}
+
+pub fn (c *Config) data_path() str {
+	return c.abs_path(c.data_dir)
+}
+
+pub fn (c *Config) out_path() str {
+	return c.abs_path(c.out)
+}
+
+pub fn (c *Config) cache_path() str {
+	return filepath.join(c.abs_path(c.cache_dir), "cache.bin")
+}
+
+// Parses Linux CPU list syntax such as "0-7,12,14-15".
+fn count_cpu_list(list str) i64 {
+	s := strings.trim_space(list)
+	if s == "" {
+		return 0
+	}
+	total := i64(0)
+	parts := strings.split(s, ",")
+	for _, p := range parts {
+		part := strings.trim_space(p)
+		if part == "" {
+			continue
+		}
+		lo_s, hi_s, has_dash := strings.cut(part, "-")
+		lo, err_lo := strconv.atoi(lo_s)
+		if err_lo != nil {
+			continue
+		}
+		if !has_dash {
+			total++
+			continue
+		}
+		hi, err_hi := strconv.atoi(hi_s)
+		if err_hi != nil || hi < lo {
+			continue
+		}
+		total += (hi - lo) + 1
+	}
+	return total
+}
+
+pub fn detect_cpus() i64 {
+	if status_bytes, err := os.read_file("/proc/self/status"); err == nil {
+		status := str(status_bytes)
+		idx := strings.index(status, "Cpus_allowed_list:")
+		if idx >= 0 {
+			rest := status[idx + len("Cpus_allowed_list:"):]
+			line, _, _ := strings.cut(rest, "\n")
+			n := count_cpu_list(line)
+			if n > 0 {
+				return n
+			}
+		}
+	}
+	if online_bytes, err := os.read_file("/sys/devices/system/cpu/online"); err == nil {
+		n := count_cpu_list(str(online_bytes))
+		if n > 0 {
+			return n
+		}
+	}
+	return 8
+}

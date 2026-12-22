@@ -1,0 +1,548 @@
+import (
+	"encoding/binary"
+	"errors"
+	"math"
+	"os"
+	"text/template"
+	"unsafe"
+)
+
+const cache_magic u32 = 0x4E464642 // "BFFN"
+const cache_version u32 = 3
+
+pub fn hash_mix(x u64) u64 {
+	v := x
+	v = (v ^ (v >> u64(30))) * u64(0xbf58476d1ce4e5b9)
+	v = (v ^ (v >> u64(27))) * u64(0x94d049bb133111eb)
+	return v ^ (v >> u64(31))
+}
+
+// Fast 64-bit FNV-1a with 8-byte unrolled mixing for large buffers.
+pub fn hash_bytes(data []u8) u64 {
+	h := u64(14695981039346656037)
+	n := len(data)
+	i := i64(0)
+	for i + 8 <= n {
+		w := binary.little_endian().u64(data[i:i + 8])
+		h = (h ^ w) * u64(1099511628211)
+		i += 8
+	}
+	for i < n {
+		h = (h ^ u64(data[i])) * u64(1099511628211)
+		i++
+	}
+	return hash_mix(h ^ u64(n))
+}
+
+pub fn hash_str(s str) u64 {
+	h := u64(14695981039346656037)
+	n := len(s)
+	for i := i64(0); i < n; i++ {
+		h = (h ^ u64(s[i])) * u64(1099511628211)
+	}
+	return hash_mix(h ^ u64(n))
+}
+
+const hex_chars str = "0123456789abcdef"
+
+pub fn hex64_short(h u64) str {
+	var buf [8]u8
+	v := h
+	for i := 7; i >= 0; i-- {
+		buf[i] = hex_chars[i64(v & u64(0xf))]
+		v = v >> u64(4)
+	}
+	return str(buf[:])
+}
+
+pub type CachedContent struct {
+	pub rel_path      str
+	pub size          i64
+	pub mtime_ns      i64
+	pub src_hash      u64
+	pub out_hash      u64
+	pub template_name str
+	pub meta          FrontMatter
+	pub headings      []Heading
+	pub first_h1      str
+	pub summary       str
+	pub word_count    i64
+	pub reading_time  i64
+	pub body_html     []u8
+}
+
+pub type CachedStatic struct {
+	pub rel_path     str
+	pub size         i64
+	pub mtime_ns     i64
+	pub content_hash u64
+}
+
+pub type CacheManifest struct {
+	pub version      u32
+	pub config_hash  u64
+	pub data_hash    u64
+	pub content      map[str]CachedContent
+	pub templates    map[str]u64
+	pub static_files map[str]CachedStatic
+	pub outputs      map[str]u64
+}
+
+pub fn new_cache_manifest() CacheManifest {
+	return CacheManifest{
+		version: cache_version,
+		content: make(map[str]CachedContent),
+		templates: make(map[str]u64),
+		static_files: make(map[str]CachedStatic),
+		outputs: make(map[str]u64),
+	}
+}
+
+type BufWriter struct {
+	buf []u8
+}
+
+fn (w *BufWriter) put_u8(v u8) void {
+	w.buf = append(w.buf, v)
+}
+
+fn (w *BufWriter) put_bool(v bool) void {
+	if v {
+		w.buf = append(w.buf, 1)
+	} else {
+		w.buf = append(w.buf, 0)
+	}
+}
+
+fn (w *BufWriter) put_u32(v u32) void {
+	w.buf = binary.little_endian().append_u32(w.buf, v)
+}
+
+fn (w *BufWriter) put_u64(v u64) void {
+	w.buf = binary.little_endian().append_u64(w.buf, v)
+}
+
+fn (w *BufWriter) put_i64(v i64) void {
+	w.put_u64(u64(v))
+}
+
+fn (w *BufWriter) put_bytes(b []u8) void {
+	w.put_u32(u32(len(b)))
+	if len(b) > 0 {
+		w.buf = append(w.buf, ...b)
+	}
+}
+
+fn (w *BufWriter) put_str(s str) void {
+	w.put_u32(u32(len(s)))
+	if len(s) > 0 {
+		w.buf = append(w.buf, ...s)
+	}
+}
+
+fn (w *BufWriter) put_str_slice(xs []str) void {
+	w.put_u32(u32(len(xs)))
+	for _, s := range xs {
+		w.put_str(s)
+	}
+}
+
+fn (w *BufWriter) put_tpl_value(v template.Value) void {
+	switch v {
+	case .null:
+		w.put_u8(0)
+	case .bool(b):
+		w.put_u8(1)
+		w.put_bool(b)
+	case .int(n):
+		w.put_u8(2)
+		w.put_i64(n)
+	case .uint(u):
+		w.put_u8(3)
+		w.put_u64(u)
+	case .float(f):
+		w.put_u8(4)
+		w.put_u64(float_bits(f))
+	case .str(s):
+		w.put_u8(5)
+		w.put_str(s)
+	case .list(items):
+		w.put_u8(6)
+		w.put_u32(u32(len(items)))
+		for _, it := range items {
+			w.put_tpl_value(it)
+		}
+	case .obj(m):
+		w.put_u8(7)
+		w.put_u32(u32(len(m)))
+		for k, val := range m {
+			w.put_str(k)
+			w.put_tpl_value(val)
+		}
+	case .safe(sf):
+		w.put_u8(8)
+		w.put_u8(u8(sf.kind))
+		w.put_str(sf.value)
+	}
+}
+
+fn float_bits(f f64) u64 {
+	return math.f64_bits(f)
+}
+
+fn (w *BufWriter) put_frontmatter(fm *FrontMatter) void {
+	w.put_str(fm.title)
+	w.put_str(fm.date)
+	w.put_str(fm.updated)
+	w.put_bool(fm.draft)
+	w.put_str(fm.slug)
+	w.put_str(fm.url)
+	w.put_str(fm.template)
+	w.put_str(fm.summary)
+	w.put_str(fm.description)
+	w.put_i64(fm.weight)
+	w.put_str_slice(fm.tags)
+	w.put_str_slice(fm.categories)
+	w.put_bool(fm.has_date)
+	w.put_bool(fm.has_weight)
+	w.put_bool(fm.has_draft)
+	w.put_u32(u32(len(fm.extra_tax)))
+	for k, vals := range fm.extra_tax {
+		w.put_str(k)
+		w.put_str_slice(vals)
+	}
+	w.put_u32(u32(len(fm.params)))
+	for k, val := range fm.params {
+		w.put_str(k)
+		w.put_tpl_value(val)
+	}
+}
+
+type BufReader struct {
+	data []u8
+	pos  i64
+}
+
+fn (r *BufReader) need(n i64) error {
+	if n < 0 || r.pos + n > len(r.data) {
+		return errors.new("cache: truncated")
+	}
+	return nil
+}
+
+fn (r *BufReader) get_u8() (u8, error) {
+	try r.need(1)
+	b := r.data[r.pos]
+	r.pos++
+	return b, nil
+}
+
+fn (r *BufReader) get_bool() (bool, error) {
+	b := try r.get_u8()
+	return b != 0, nil
+}
+
+fn (r *BufReader) get_u32() (u32, error) {
+	try r.need(4)
+	v := binary.little_endian().u32(r.data[r.pos:r.pos + 4])
+	r.pos += 4
+	return v, nil
+}
+
+fn (r *BufReader) get_u64() (u64, error) {
+	try r.need(8)
+	v := binary.little_endian().u64(r.data[r.pos:r.pos + 8])
+	r.pos += 8
+	return v, nil
+}
+
+fn (r *BufReader) get_i64() (i64, error) {
+	v := try r.get_u64()
+	return i64(v), nil
+}
+
+fn (r *BufReader) get_bytes() ([]u8, error) {
+	n := i64(try r.get_u32())
+	try r.need(n)
+	if n == 0 {
+		return nil, nil
+	}
+	// Slice directly into the immutable loaded cache buffer (zero copy/alloc).
+	out := r.data[r.pos:r.pos + n]
+	r.pos += n
+	return out, nil
+}
+
+fn (r *BufReader) get_str() (str, error) {
+	n := i64(try r.get_u32())
+	try r.need(n)
+	if n == 0 {
+		return "", nil
+	}
+	s := unsafe.str_from_bytes(r.data[r.pos:r.pos + n])
+	r.pos += n
+	return s, nil
+}
+
+fn (r *BufReader) get_str_slice() ([]str, error) {
+	n := i64(try r.get_u32())
+	if n == 0 {
+		return nil, nil
+	}
+	out := make([]str, 0, n)
+	for i := i64(0); i < n; i++ {
+		out = append(out, try r.get_str())
+	}
+	return out, nil
+}
+
+fn (r *BufReader) get_tpl_value(depth i64) (template.Value, error) {
+	if depth > 64 {
+		return template.Value.null, errors.new("cache: value nesting too deep")
+	}
+	tag := try r.get_u8()
+	switch tag {
+	case 0:
+		return template.Value.null, nil
+	case 1:
+		return template.Value.bool(try r.get_bool()), nil
+	case 2:
+		return template.Value.int(try r.get_i64()), nil
+	case 3:
+		return template.Value.uint(try r.get_u64()), nil
+	case 4:
+		bits := try r.get_u64()
+		return template.Value.float(math.f64_from_bits(bits)), nil
+	case 5:
+		return template.Value.str(try r.get_str()), nil
+	case 6:
+		n := i64(try r.get_u32())
+		items := make([]template.Value, 0, n)
+		for i := i64(0); i < n; i++ {
+			items = append(items, try r.get_tpl_value(depth + 1))
+		}
+		return template.Value.list(items), nil
+	case 7:
+		n := i64(try r.get_u32())
+		m := make(map[str]template.Value)
+		for i := i64(0); i < n; i++ {
+			k := try r.get_str()
+			val := try r.get_tpl_value(depth + 1)
+			m[k] = val
+		}
+		return template.Value.obj(m), nil
+	case 8:
+		sk := try r.get_u8()
+		s := try r.get_str()
+		return template.Value.safe(template.SafeStr{kind: safe_kind_from_u8(sk), value: s}), nil
+	default:
+		return template.Value.null, errors.new("cache: invalid value tag")
+	}
+}
+
+fn (r *BufReader) get_frontmatter() (FrontMatter, error) {
+	var fm FrontMatter
+	fm.title = try r.get_str()
+	fm.date = try r.get_str()
+	fm.updated = try r.get_str()
+	fm.draft = try r.get_bool()
+	fm.slug = try r.get_str()
+	fm.url = try r.get_str()
+	fm.template = try r.get_str()
+	fm.summary = try r.get_str()
+	fm.description = try r.get_str()
+	fm.weight = try r.get_i64()
+	fm.tags = try r.get_str_slice()
+	fm.categories = try r.get_str_slice()
+	fm.has_date = try r.get_bool()
+	fm.has_weight = try r.get_bool()
+	fm.has_draft = try r.get_bool()
+	ntax := i64(try r.get_u32())
+	if ntax > 0 {
+		fm.extra_tax = make(map[str][]str)
+		for i := i64(0); i < ntax; i++ {
+			k := try r.get_str()
+			fm.extra_tax[k] = try r.get_str_slice()
+		}
+	}
+	nparams := i64(try r.get_u32())
+	if nparams > 0 {
+		fm.params = make(map[str]template.Value)
+		for i := i64(0); i < nparams; i++ {
+			k := try r.get_str()
+			fm.params[k] = try r.get_tpl_value(0)
+		}
+	}
+	return fm, nil
+}
+
+pub fn load_cache(path str) CacheManifest {
+	data, err := os.read_file(path)
+	if err != nil || len(data) < 24 {
+		return new_cache_manifest()
+	}
+	r := BufReader{data: data, pos: 0}
+	m, derr := decode_cache(&r)
+	if derr != nil {
+		return new_cache_manifest()
+	}
+	return m
+}
+
+fn decode_cache(r *BufReader) (CacheManifest, error) {
+	magic := try r.get_u32()
+	if magic != cache_magic {
+		return CacheManifest{}, errors.new("cache: bad magic")
+	}
+	ver := try r.get_u32()
+	if ver != cache_version {
+		return CacheManifest{}, errors.new("cache: version mismatch")
+	}
+	m := new_cache_manifest()
+	m.config_hash = try r.get_u64()
+	m.data_hash = try r.get_u64()
+
+	nc := i64(try r.get_u32())
+	for i := i64(0); i < nc; i++ {
+		var cc CachedContent
+		cc.rel_path = try r.get_str()
+		cc.size = try r.get_i64()
+		cc.mtime_ns = try r.get_i64()
+		cc.src_hash = try r.get_u64()
+		cc.out_hash = try r.get_u64()
+		cc.template_name = try r.get_str()
+		cc.meta = try r.get_frontmatter()
+		nh := i64(try r.get_u32())
+		if nh > 0 {
+			cc.headings = make([]Heading, 0, nh)
+			for j := i64(0); j < nh; j++ {
+				lvl := try r.get_i64()
+				txt := try r.get_str()
+				id := try r.get_str()
+				cc.headings = append(cc.headings, Heading{level: lvl, text: txt, id: id})
+			}
+		}
+		cc.first_h1 = try r.get_str()
+		cc.summary = try r.get_str()
+		cc.word_count = try r.get_i64()
+		cc.reading_time = try r.get_i64()
+		cc.body_html = try r.get_bytes()
+		m.content[cc.rel_path] = cc
+	}
+
+	nt := i64(try r.get_u32())
+	for i := i64(0); i < nt; i++ {
+		k := try r.get_str()
+		m.templates[k] = try r.get_u64()
+	}
+
+	ns := i64(try r.get_u32())
+	for i := i64(0); i < ns; i++ {
+		rel := try r.get_str()
+		sz := try r.get_i64()
+		mt := try r.get_i64()
+		ch := try r.get_u64()
+		m.static_files[rel] = CachedStatic{rel_path: rel, size: sz, mtime_ns: mt, content_hash: ch}
+	}
+
+	no := i64(try r.get_u32())
+	for i := i64(0); i < no; i++ {
+		k := try r.get_str()
+		m.outputs[k] = try r.get_u64()
+	}
+
+	return m, nil
+}
+
+pub fn save_cache(path str, m *CacheManifest) error {
+	dir := dir_of(path)
+	if dir != "" && dir != "." {
+		try os.mkdir_all(dir, 0x1ed)
+	}
+	w := BufWriter{buf: make([]u8, 0, 4096)}
+	w.put_u32(cache_magic)
+	w.put_u32(cache_version)
+	w.put_u64(m.config_hash)
+	w.put_u64(m.data_hash)
+
+	w.put_u32(u32(len(m.content)))
+	for _, cc := range m.content {
+		w.put_str(cc.rel_path)
+		w.put_i64(cc.size)
+		w.put_i64(cc.mtime_ns)
+		w.put_u64(cc.src_hash)
+		w.put_u64(cc.out_hash)
+		w.put_str(cc.template_name)
+		w.put_frontmatter(&cc.meta)
+		w.put_u32(u32(len(cc.headings)))
+		for _, h := range cc.headings {
+			w.put_i64(h.level)
+			w.put_str(h.text)
+			w.put_str(h.id)
+		}
+		w.put_str(cc.first_h1)
+		w.put_str(cc.summary)
+		w.put_i64(cc.word_count)
+		w.put_i64(cc.reading_time)
+		w.put_bytes(cc.body_html)
+	}
+
+	w.put_u32(u32(len(m.templates)))
+	for k, h := range m.templates {
+		w.put_str(k)
+		w.put_u64(h)
+	}
+
+	w.put_u32(u32(len(m.static_files)))
+	for _, sf := range m.static_files {
+		w.put_str(sf.rel_path)
+		w.put_i64(sf.size)
+		w.put_i64(sf.mtime_ns)
+		w.put_u64(sf.content_hash)
+	}
+
+	w.put_u32(u32(len(m.outputs)))
+	for k, h := range m.outputs {
+		w.put_str(k)
+		w.put_u64(h)
+	}
+
+	return os.write_file_atomic(path, w.buf, 0x1a4)
+}
+
+fn safe_kind_from_u8(k u8) template.SafeKind {
+	switch k {
+	case 1:
+		return .html
+	case 2:
+		return .html_attr
+	case 3:
+		return .js
+	case 4:
+		return .js_str
+	case 5:
+		return .css
+	case 6:
+		return .url
+	case 7:
+		return .srcset
+	default:
+		return .none
+	}
+}
+
+fn dir_of(path str) str {
+	last := i64(-1)
+	for i := i64(0); i < len(path); i++ {
+		if path[i] == '/' {
+			last = i
+		}
+	}
+	if last < 0 {
+		return ""
+	}
+	if last == 0 {
+		return "/"
+	}
+	return path[:last]
+}

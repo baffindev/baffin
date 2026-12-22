@@ -1,0 +1,7 @@
+/baffin
+.baf/
+.baffin/
+public/
+docs/.baffin/
+docs/public/
+__pycache__/

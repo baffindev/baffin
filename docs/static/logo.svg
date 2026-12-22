@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Baffin">
+  <rect width="128" height="128" rx="28" fill="#0f172a"/>
+  <path d="M22 92 L54 30 L76 68 L88 48 L108 92 Z" fill="#38bdf8"/>
+  <path d="M54 30 L64 92 L22 92 Z" fill="#e0f2fe"/>
+  <path d="M88 48 L96 92 L76 68 Z" fill="#7dd3fc"/>
+  <path d="M18 92 H110" stroke="#bae6fd" stroke-width="4" stroke-linecap="round"/>
+</svg>

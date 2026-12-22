@@ -1,0 +1,221 @@
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+fn test_frontmatter_fast_and_fallback(t *testing.T) void {
+	src := "+++\ntitle = \"Hello World\"\ndate = 2026-03-14\ntags = [\"baf\", \"ssg\"]\nweight = 5\ndraft = true\nauthor = \"Travis\"\n+++\n\nBody text.\n"
+	fm_str, body, has_fm, err := split_frontmatter(src)
+	t.assert(err == nil && has_fm, "split_frontmatter failed")
+	t.assert(strings.trim_space(body) == "Body text.", "body mismatch: " + body)
+
+	fm, perr := parse_frontmatter(fm_str, []str{"tags"})
+	t.assert(perr == nil, "parse_frontmatter failed")
+	t.assert(fm.title == "Hello World", "title")
+	t.assert(fm.date == "2026-03-14" && fm.has_date, "date")
+	t.assert(fm.weight == 5 && fm.has_weight, "weight")
+	t.assert(fm.draft && fm.has_draft, "draft")
+	t.assert(len(fm.tags) == 2 && fm.tags[0] == "baf" && fm.tags[1] == "ssg", "tags")
+	av, aok := fm.params["author"]
+	t.assert(aok, "custom param author missing")
+	_ = av
+
+	// Complex TOML fallback (escapes + subtable).
+	complex := "+++\ntitle = \"Line \\\"one\\\"\"\n[extra]\ncount = 42\n+++\n\nHi"
+	cfm_s, _, chas, cerr := split_frontmatter(complex)
+	t.assert(cerr == nil && chas, "complex split failed")
+	cfm, cperr := parse_frontmatter(cfm_s, []str{"tags"})
+	t.assert(cperr == nil, "complex parse failed")
+	t.assert(cfm.title == "Line \"one\"", "escaped title: " + cfm.title)
+	_, has_extra := cfm.params["extra"]
+	t.assert(has_extra, "subtable param extra missing")
+}
+
+fn test_filename_meta_and_slug(t *testing.T) void {
+	d, s := parse_filename_meta("2026-01-05-my-post")
+	t.assert(d == "2026-01-05" && s == "my-post", "date prefix")
+	d2, s2 := parse_filename_meta("about")
+	t.assert(d2 == "" && s2 == "about", "no date prefix")
+	t.assert(slugify("Hello, World! v2.0") == "hello-world-v2-0", "slugify")
+	t.assert(humanize_slug("fast-ssg_guide") == "Fast Ssg Guide", "humanize")
+}
+
+fn test_markdown_core_and_gfm(t *testing.T) void {
+	md := new_md_scratch()
+	src := "# Title\n\n" +
+		"Intro paragraph with *em*, **strong**, ***both***, ~~gone~~, and `a < b`.\n\n" +
+		"<!--more-->\n\n" +
+		"## Details\n\n" +
+		"## Details\n\n" +
+		"```baf\nfn main() void { if a < b && c > d {} }\n```\n\n" +
+		"> Quote line\n\n" +
+		"- [x] done\n" +
+		"- [ ] todo\n\n" +
+		"| Name | Score |\n" +
+		"| :--- | ---: |\n" +
+		"| Alice | 10 |\n\n" +
+		"See [Baf][baf] and [bad](javascript:alert(1)).\n\n" +
+		"[baf]: https://baflang.dev \"Baf Lang\"\n"
+
+	res := render_markdown(&md, src)
+	html := str(md.out[:res.html_len])
+
+	t.assert(res.first_h1 == "Title", "first_h1: " + res.first_h1)
+	t.assert(len(res.headings) == 3, "expected 3 headings, got " + int_to_str(len(res.headings)))
+	t.assert(res.headings[1].id == "details" && res.headings[2].id == "details-1", "dedup heading ids")
+	t.assert(strings.contains(res.summary, "Intro paragraph"), "summary: " + res.summary)
+	t.assert(!strings.contains(res.summary, "Details"), "summary stopped at <!--more-->")
+	t.assert(strings.contains(html, "<em>em</em>"), "em")
+	t.assert(strings.contains(html, "<strong>strong</strong>"), "strong")
+	t.assert(strings.contains(html, "<del>gone</del>"), "strikethrough")
+	t.assert(strings.contains(html, "<code>a &lt; b</code>"), "code span escaped")
+	t.assert(strings.contains(html, "<pre><code class=\"language-baf\">"), "fenced code lang")
+	t.assert(strings.contains(html, "if a &lt; b &amp;&amp; c &gt; d"), "fenced code escaped")
+	t.assert(strings.contains(html, "<blockquote>"), "blockquote")
+	t.assert(strings.contains(html, "checked disabled"), "task checked")
+	t.assert(strings.contains(html, "<th align=\"right\">Score</th>"), "table align")
+	t.assert(strings.contains(html, "<a href=\"https://baflang.dev\" title=\"Baf Lang\">Baf</a>"), "ref link")
+	t.assert(!strings.contains(html, "javascript:"), "unsafe url stripped")
+	t.assert(res.word_count > 10 && res.reading_time == 1, "word count / reading time")
+}
+
+fn render_html(src str) str {
+	md := new_md_scratch()
+	res := render_markdown(&md, src)
+	return str(md.out[:res.html_len])
+}
+
+fn test_markdown_custom_heading_ids(t *testing.T) void {
+	md := new_md_scratch()
+	// The generated "intro" must avoid the explicit one that comes later.
+	res := render_markdown(&md, "# Intro\n\n## The *CLI* {#cli.v2}\n\n## Closed {#shut} ##\n\nSetext {#under}\n---\n\n> ## Quoted {#intro}\n")
+	html := str(md.out[:res.html_len])
+	t.assert(strings.contains(html, "<h1 id=\"intro-1\">Intro</h1>"), "generated id avoids explicit: " + html)
+	t.assert(strings.contains(html, "<h2 id=\"cli.v2\">The <em>CLI</em></h2>"), "explicit id: " + html)
+	t.assert(strings.contains(html, "<h2 id=\"shut\">Closed</h2>"), "id before closing hashes: " + html)
+	t.assert(strings.contains(html, "<h2 id=\"under\">Setext</h2>"), "setext id: " + html)
+	t.assert(strings.contains(html, "<h2 id=\"intro\">Quoted</h2>"), "nested id: " + html)
+	t.assert(res.headings[1].id == "cli.v2" && res.headings[1].text == "The CLI", "toc entry")
+
+	html = render_html("## A {#}\n\n## B {#x y}\n\n## C{#c}\n\n## D {#\"><b>}\n")
+	t.assert(strings.contains(html, "A {#}</h2>"), "empty id is text: " + html)
+	t.assert(strings.contains(html, "B {#x y}</h2>"), "id with space is text: " + html)
+	t.assert(strings.contains(html, "C{#c}</h2>"), "id needs leading space: " + html)
+	t.assert(!strings.contains(html, "id=\"\""), "unsafe id rejected: " + html)
+
+	html = render_html("## A\n\n## A\n\n## A 1\n\n```\n## Fenced {#b}\n```\n\n## B\n")
+	t.assert(strings.contains(html, "<h2 id=\"a-1-1\">A 1</h2>"), "generated ids are unique: " + html)
+	t.assert(strings.contains(html, "<h2 id=\"b\">B</h2>"), "fenced ids are not reserved: " + html)
+}
+
+fn test_markdown_code_titles(t *testing.T) void {
+	html := render_html("```baf title=\"a <b>.baf\"\nx\n```\n")
+	want := "<div class=\"code-block\">\n<div class=\"code-header\"><span>a &lt;b&gt;.baf</span></div>\n<pre><code class=\"language-baf\">x\n</code></pre>\n</div>\n"
+	t.assert(html == want, "titled block: " + html)
+	html = render_html("~~~ title='only title'\nx\n~~~\n")
+	t.assert(strings.contains(html, "<span>only title</span>") && strings.contains(html, "<pre><code>x"), "title without language: " + html)
+	html = render_html("```sh other=\"a title=b\" title=run.sh\nx\n```\n")
+	t.assert(strings.contains(html, "<span>run.sh</span>"), "bare title: " + html)
+	t.assert(render_html("```baf foo\nx\n```\n") == "<pre><code class=\"language-baf\">x\n</code></pre>\n", "untitled block unchanged")
+}
+
+fn test_markdown_raw_html_blocks(t *testing.T) void {
+	src := "<pre>\none\n\n*two*\n</pre>\n"
+	html := render_html(src + "\n*after*\n")
+	t.assert(html == src + "<p><em>after</em></p>\n", "pre keeps blank lines: " + html)
+	html = render_html("<SCRIPT async>\na\n\n*b*\n</Script>\n*after*\n")
+	t.assert(strings.contains(html, "\n*b*\n</Script>\n<p><em>after</em>"), "script, any case: " + html)
+	html = render_html("<pre>one</pre>\n*after*\n")
+	t.assert(strings.contains(html, "<em>after</em>"), "one-line pre: " + html)
+	html = render_html("<div>\n\n*in*\n\n</div>\n")
+	t.assert(strings.contains(html, "<em>in</em>"), "div still ends at blank line: " + html)
+}
+
+fn test_full_build_incremental_and_prune(t *testing.T) void {
+	root, err := os.mkdir_temp("", "baffin-e2e-*")
+	t.assert(err == nil, "mkdir_temp")
+	defer os.remove_all(root)
+
+	t.assert(init_site(root) == nil, "init_site")
+	t.assert(os.write_file(filepath.join(root, "content/blog/2026-02-01-second.md"), []u8("+++\ntitle = \"Second <Post>\"\ntags = [\"baffin\", \"speed\"]\n+++\n\nSecond body.\n"), 0x1a4) == nil, "write second post")
+	t.assert(os.write_file(filepath.join(root, "content/blog/draft-one.md"), []u8("+++\ntitle = \"Secret\"\ndraft = true\n+++\n\nHidden.\n"), 0x1a4) == nil, "write draft")
+
+	cfg, cerr := load_config(root)
+	t.assert(cerr == nil, "load_config")
+	cfg.search_index = true
+
+	// 1. Cold build
+	res1, berr1 := build_site(&cfg, nil, false, true)
+	if berr1 != nil {
+		t.error("cold build: " + berr1.error())
+		return
+	}
+	t.assert(res1.stats.total_pages == 2, "expected 2 published pages (draft excluded)")
+	t.assert(res1.stats.parsed_pages == 4, "expected 4 parsed (home + 2 posts + draft cached)")
+	t.assert(os.exists(filepath.join(root, "public/index.html")), "index.html missing")
+	t.assert(os.exists(filepath.join(root, "public/blog/hello/index.html")), "hello missing")
+	t.assert(os.exists(filepath.join(root, "public/blog/second/index.html")), "second missing")
+	t.assert(!os.exists(filepath.join(root, "public/blog/draft-one/index.html")), "draft should not publish")
+	t.assert(os.exists(filepath.join(root, "public/tags/speed/index.html")), "tag page missing")
+	t.assert(os.exists(filepath.join(root, "public/rss.xml")), "rss.xml missing")
+	t.assert(os.exists(filepath.join(root, "public/sitemap.xml")), "sitemap.xml missing")
+	t.assert(os.exists(filepath.join(root, "public/search.json")), "search.json missing")
+	t.assert(os.exists(filepath.join(root, "public/style.css")), "style.css missing")
+
+	// Check contextual HTML escaping on title and asset_url hash.
+	sec_bytes, _ := os.read_file(filepath.join(root, "public/blog/second/index.html"))
+	sec_html := str(sec_bytes)
+	t.assert(strings.contains(sec_html, "Second &lt;Post&gt;"), "title should be auto-escaped")
+	t.assert(strings.contains(sec_html, "style.css?v="), "asset_url hash missing")
+	t.assert(strings.contains(sec_html, "<h1>Second &lt;Post&gt;</h1>"), "h1 escaped")
+
+	// 2. Warm no-op build (reload cache from disk)
+	prev := load_cache(cfg.cache_path())
+	res2, berr2 := build_site(&cfg, &prev, false, true)
+	t.assert(berr2 == nil, "warm build")
+	t.assert(res2.stats.parsed_pages == 0, "warm build should parse 0 pages")
+	t.assert(res2.stats.cache_hits == 4, "warm build should hit 4 cache entries")
+	t.assert(res2.stats.written_files == 0, "warm build should skip all writes")
+	t.assert(res2.stats.skipped_writes > 0, "warm build should record skipped writes")
+
+	// 3. Edit 1 post -> only 1 parsed!
+	t.assert(os.write_file(filepath.join(root, "content/blog/hello.md"), []u8("+++\ntitle = \"Hello Updated\"\ndate = 2026-01-05\ntags = [\"baffin\"]\n+++\n\nUpdated body.\n"), 0x1a4) == nil, "edit hello")
+	prev2 := load_cache(cfg.cache_path())
+	res3, berr3 := build_site(&cfg, &prev2, false, true)
+	t.assert(berr3 == nil, "incremental post build")
+	t.assert(res3.stats.parsed_pages == 1, "should parse only 1 edited post, got " + int_to_str(res3.stats.parsed_pages))
+	hello_b, _ := os.read_file(filepath.join(root, "public/blog/hello/index.html"))
+	t.assert(strings.contains(str(hello_b), "Hello Updated"), "updated title rendered")
+
+	// 4. Edit template partial -> 0 Markdown re-parses, outputs updated!
+	t.assert(os.write_file(filepath.join(root, "templates/partials/nav.html"), []u8("<nav><a href=\"/\">HOME-V2</a></nav>"), 0x1a4) == nil, "edit nav")
+	prev3 := load_cache(cfg.cache_path())
+	res4, berr4 := build_site(&cfg, &prev3, false, true)
+	t.assert(berr4 == nil, "incremental template build")
+	t.assert(res4.stats.parsed_pages == 0, "template edit should re-parse 0 md files")
+	idx_b, _ := os.read_file(filepath.join(root, "public/index.html"))
+	t.assert(strings.contains(str(idx_b), "HOME-V2"), "nav update propagated")
+
+	// 5. Remove 1 post -> stale output pruned!
+	t.assert(os.remove(filepath.join(root, "content/blog/2026-02-01-second.md")) == nil, "remove second")
+	prev4 := load_cache(cfg.cache_path())
+	res5, berr5 := build_site(&cfg, &prev4, false, true)
+	t.assert(berr5 == nil, "prune build")
+	t.assert(!os.exists(filepath.join(root, "public/blog/second/index.html")), "deleted post output should be pruned")
+	t.assert(!os.exists(filepath.join(root, "public/tags/speed/index.html")), "orphan tag output should be pruned")
+	t.assert(res5.stats.pruned_files >= 2, "pruned count")
+}
+
+fn test_url_collision_error(t *testing.T) void {
+	root, err := os.mkdir_temp("", "baffin-col-*")
+	t.assert(err == nil, "mkdir_temp")
+	defer os.remove_all(root)
+	t.assert(init_site(root) == nil, "init_site")
+	t.assert(os.write_file(filepath.join(root, "content/a.md"), []u8("+++\ntitle = \"A\"\nurl = \"/same/\"\n+++\nA"), 0x1a4) == nil, "write a")
+	t.assert(os.write_file(filepath.join(root, "content/b.md"), []u8("+++\ntitle = \"B\"\nurl = \"/same/\"\n+++\nB"), 0x1a4) == nil, "write b")
+	cfg, _ := load_config(root)
+	_, berr := build_site(&cfg, nil, false, true)
+	t.assert(berr != nil && strings.contains(berr.error(), "collision"), "expected collision error")
+}

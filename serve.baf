@@ -1,0 +1,264 @@
+import (
+	"fmt"
+	"net/http"
+	"net/websocket"
+	"os"
+	"strings"
+	"sync"
+	"task"
+	"time"
+)
+
+type ServerState struct {
+	mu          sync.RWMutex
+	mem_files   map[str]MemResp
+	static_map  map[str]str
+	cache       CacheManifest
+	ws_mu       sync.Mutex
+	ws_clients  []*websocket.Conn
+}
+
+fn (st *ServerState) swap(res BuildResult) void {
+	st.mu.lock()
+	st.mem_files = res.mem_files
+	st.static_map = res.static_map
+	st.cache = res.cache
+	st.mu.unlock()
+}
+
+fn (st *ServerState) add_ws(c *websocket.Conn) void {
+	st.ws_mu.lock()
+	st.ws_clients = append(st.ws_clients, c)
+	st.ws_mu.unlock()
+}
+
+fn (st *ServerState) remove_ws(c *websocket.Conn) void {
+	st.ws_mu.lock()
+	out := make([]*websocket.Conn, 0, len(st.ws_clients))
+	for _, x := range st.ws_clients {
+		if x != c {
+			out = append(out, x)
+		}
+	}
+	st.ws_clients = out
+	st.ws_mu.unlock()
+}
+
+fn (st *ServerState) broadcast(msg str) void {
+	st.ws_mu.lock()
+	clients := make([]*websocket.Conn, len(st.ws_clients))
+	_ = copy(clients, st.ws_clients)
+	st.ws_mu.unlock()
+
+	for _, c := range clients {
+		if c.write_text(msg) != nil {
+			st.remove_ws(c)
+			_ = c.close(websocket.status_going_away, "")
+		}
+	}
+}
+
+fn (st *ServerState) lookup_mem(url_path str) (MemResp, bool) {
+	p := strings.trim_prefix(url_path, "/")
+	if p == "" {
+		p = "index.html"
+	}
+	st.mu.rlock()
+	defer st.mu.runlock()
+	if r, ok := st.mem_files[p]; ok {
+		return r, true
+	}
+	cand := strings.trim_suffix(p, "/") + "/index.html"
+	if r, ok := st.mem_files[cand]; ok {
+		return r, true
+	}
+	return MemResp{}, false
+}
+
+fn (st *ServerState) lookup_static(url_path str) (str, bool) {
+	st.mu.rlock()
+	defer st.mu.runlock()
+	abs, ok := st.static_map[url_path]
+	return abs, ok
+}
+
+fn (st *ServerState) lookup_404() (MemResp, bool) {
+	st.mu.rlock()
+	defer st.mu.runlock()
+	r, ok := st.mem_files["404.html"]
+	return r, ok
+}
+
+type WatchSnap struct {
+	content_h  u64
+	template_h u64
+	static_h   u64
+	static_css bool
+	data_h     u64
+	cfg_h      u64
+}
+
+fn take_snap(cfg *Config) WatchSnap {
+	ch, _, _ := walk_tree_fast_hash(cfg.content_path())
+	th, _, _ := walk_tree_fast_hash(cfg.templates_path())
+	sh, sc, _ := walk_tree_fast_hash(cfg.static_path())
+	dh, _, _ := walk_tree_fast_hash(cfg.data_path())
+	cfgh := u64(0)
+	cfg_file := cfg.abs_path("baffin.toml")
+	if info, err := os.stat(cfg_file); err == nil {
+		cfgh = hash_mix(u64(info.size) ^ u64(info.mod_time.unix_nano()))
+	}
+	return WatchSnap{
+		content_h: ch,
+		template_h: th,
+		static_h: sh,
+		static_css: sc,
+		data_h: dh,
+		cfg_h: cfgh,
+	}
+}
+
+pub fn serve_site(initial_cfg Config) error {
+	cfg := initial_cfg
+	cfg.live_reload = true
+	prev_cache := load_cache(cfg.cache_path())
+	res, err := build_site(&cfg, &prev_cache, true, cfg.write_disk)
+	if err != nil {
+		return err
+	}
+	print_build_summary(&res.stats, "built")
+
+	st := new(ServerState)
+	st.swap(res)
+
+	mux := http.new_serve_mux()
+	try mux.handle("/__baffin_ws", http.handler_func((w http.ResponseWriter, r *http.ServerRequest) void => {
+		conn, werr := websocket.accept(w, r, nil)
+		if werr != nil {
+			return
+		}
+		st.add_ws(conn)
+		defer st.remove_ws(conn)
+		defer conn.close(websocket.status_normal_closure, "")
+		for {
+			_, _, rerr := conn.read_message()
+			if rerr != nil {
+				break
+			}
+		}
+	}))
+
+	try mux.handle("/", http.handler_func((w http.ResponseWriter, r *http.ServerRequest) void => {
+		path := r.url.path
+		if strings.contains(path, "..") {
+			http.error(w, "invalid path", http.status_bad_request)
+			return
+		}
+		if mr, ok := st.lookup_mem(path); ok {
+			w.header().set("Content-Type", mr.content_type)
+			w.header().set("Cache-Control", "no-store")
+			w.header().set("ETag", "\"" + mr.etag + "\"")
+			w.write_header(http.status_ok)
+			if r.method != "HEAD" {
+				_, _ = w.write(mr.data)
+			}
+			return
+		}
+		if abs, ok := st.lookup_static(path); ok {
+			data, rerr := os.read_file(abs)
+			if rerr == nil {
+				w.header().set("Content-Type", content_type_for(path))
+				w.header().set("Cache-Control", "no-store")
+				w.write_header(http.status_ok)
+				if r.method != "HEAD" {
+					_, _ = w.write(data)
+				}
+				return
+			}
+		}
+		if nf, ok := st.lookup_404(); ok {
+			w.header().set("Content-Type", nf.content_type)
+			w.header().set("Cache-Control", "no-store")
+			w.write_header(http.status_not_found)
+			if r.method != "HEAD" {
+				_, _ = w.write(nf.data)
+			}
+			return
+		}
+		http.not_found(w, r)
+	}))
+
+	addr := ":" + int_to_str(cfg.port)
+	fmt.println("baffin serving at http://127.0.0.1" + addr + " (live reload enabled)")
+
+	return task.supervise((s task.Scope) error => {
+		// Background watcher task: polls directory metadata every 120 ms.
+		s.spawn(() error => {
+			snap := take_snap(&cfg)
+			for !task.canceled() {
+				if task.sleep(time.milliseconds(120)) != nil {
+					return nil
+				}
+				next := take_snap(&cfg)
+				if next.content_h == snap.content_h &&
+					next.template_h == snap.template_h &&
+					next.static_h == snap.static_h &&
+					next.data_h == snap.data_h &&
+					next.cfg_h == snap.cfg_h {
+					continue
+				}
+				css_only := next.content_h == snap.content_h &&
+					next.template_h == snap.template_h &&
+					next.data_h == snap.data_h &&
+					next.cfg_h == snap.cfg_h &&
+					next.static_h != snap.static_h &&
+					next.static_css
+
+				cfg_changed := next.cfg_h != snap.cfg_h
+				snap = next
+
+				if css_only && !cfg.write_disk {
+					fmt.println("css updated")
+					st.broadcast("css")
+					continue
+				}
+
+				if cfg_changed {
+					reloaded, cerr := load_config(cfg.site_root)
+					if cerr != nil {
+						fmt.println("config error: " + cerr.error())
+						continue
+					}
+					reloaded.drafts = cfg.drafts
+					reloaded.port = cfg.port
+					reloaded.workers = cfg.workers
+					reloaded.write_disk = cfg.write_disk
+					reloaded.copy_static = cfg.copy_static
+					reloaded.live_reload = true
+					cfg = reloaded
+				}
+
+				st.mu.rlock()
+				cur_cache := st.cache
+				st.mu.runlock()
+
+				rebuilt, berr := build_site(&cfg, &cur_cache, true, cfg.write_disk)
+				if berr != nil {
+					fmt.println("rebuild error: " + berr.error())
+					continue
+				}
+				st.swap(rebuilt)
+				print_build_summary(&rebuilt.stats, "rebuilt")
+				if css_only {
+					st.broadcast("css")
+				} else {
+					st.broadcast("reload")
+				}
+			}
+			return nil
+		})
+
+		srv := http.Server{addr: addr, handler: mux}
+		return srv.listen_and_serve()
+	})
+}

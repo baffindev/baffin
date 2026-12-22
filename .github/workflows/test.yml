@@ -1,0 +1,49 @@
+name: Test
+
+on:
+  pull_request:
+  push:
+    branches: ["master", "main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Check, Test & Smoke Build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Baf
+        run: |
+          curl -fsSL https://baflang.dev/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Check and test
+        run: |
+          baf version
+          baf check .
+          baf test .
+
+      - name: Build and smoke test
+        run: |
+          baf build . --optimized --strip -o baffin
+          ./baffin version
+          smoke_dir="${{ runner.temp }}/baffin-smoke"
+          rm -rf "$smoke_dir"
+          ./baffin init "$smoke_dir"
+          ./baffin build "$smoke_dir" --search-index --stats
+          test -f "$smoke_dir/public/index.html"
+          test -f "$smoke_dir/public/blog/hello/index.html"
+          test -f "$smoke_dir/public/rss.xml"
+          test -f "$smoke_dir/public/sitemap.xml"
+          test -f "$smoke_dir/public/search.json"
+          ./baffin build docs --search-index --stats
+          test -f docs/public/index.html
+          test -f docs/public/guide/index.html

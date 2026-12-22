@@ -1,0 +1,37 @@
+import (
+	"os"
+	"path/filepath"
+)
+
+fn write_starter(root str, rel str, content str) error {
+	abs := filepath.join(root, rel)
+	d := dir_of(abs)
+	if d != "" && d != "." {
+		try os.mkdir_all(d, 0x1ed)
+	}
+	return os.write_file(abs, []u8(content), 0x1a4)
+}
+
+pub fn init_site(dir str) error {
+	try os.mkdir_all(dir, 0x1ed)
+
+	try write_starter(dir, "baffin.toml", "title = \"My Baffin Site\"\nbase_url = \"https://example.com\"\ndescription = \"Fast, simple static site built with Baffin.\"\n")
+
+	try write_starter(dir, "content/index.md", "+++\ntitle = \"Welcome\"\n+++\n\nBuilt with **Baffin** — fast builds, five concepts, zero bloat.\n")
+
+	try write_starter(dir, "content/blog/hello.md", "+++\ntitle = \"Hello Baffin\"\ndate = 2026-01-05\ntags = [\"baffin\", \"intro\"]\n+++\n\nYour first post lives at `content/blog/hello.md` and compiles to `/blog/hello/`.\n\n## Features\n\n- Zero-reflection compiled templates\n- Flat, fast Markdown rendering\n- Hardlinked static assets\n- Live reload over WebSockets\n")
+
+	try write_starter(dir, "templates/base.html", "<!doctype html>\n<html lang=\"{{ .site.language }}\">\n<head>\n  <meta charset=\"utf-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n  <title>{% block title %}{{ .title }} — {{ .site.title }}{% endblock %}</title>\n  <link rel=\"stylesheet\" href=\"{{ \"style.css\" | asset_url }}\">\n</head>\n<body>\n  {% include \"partials/nav.html\" %}\n  <main>{% block main %}{% endblock %}</main>\n  <footer><p>&copy; {{ .site.year }} {{ .site.title }}</p></footer>\n</body>\n</html>\n")
+
+	try write_starter(dir, "templates/partials/nav.html", "<nav>\n  <a href=\"/\"><strong>{{ .site.title }}</strong></a>\n  <a href=\"/blog/\">Blog</a>\n  <a href=\"/tags/\">Tags</a>\n</nav>\n")
+
+	try write_starter(dir, "templates/index.html", "{% extends \"base.html\" %}\n{% block main %}\n  <section class=\"hero\">\n    <h1>{{ .title }}</h1>\n    {{ .content }}\n  </section>\n  <h2>Recent Posts</h2>\n  <ul class=\"post-list\">\n  {% for _, p in .pages %}\n    <li><a href=\"{{ p.url }}\">{{ p.title }}</a>{% if p.date %} <small>{{ p.date | date_human }}</small>{% endif %}</li>\n  {% endfor %}\n  </ul>\n{% endblock %}\n")
+
+	try write_starter(dir, "templates/list.html", "{% extends \"base.html\" %}\n{% block main %}\n  <h1>{{ .title }}</h1>\n  {{ .content }}\n  <ul class=\"post-list\">\n  {% for _, p in .pages %}\n    <li>\n      <a href=\"{{ p.url }}\">{{ p.title }}</a>\n      {% if p.date %} <small>{{ p.date | date_human }}</small>{% endif %}\n      {% if p.summary %}<p>{{ p.summary }}</p>{% endif %}\n    </li>\n  {% endfor %}\n  </ul>\n  {% if .pagination.has_prev or .pagination.has_next %}\n  <nav class=\"pager\">\n    {% if .pagination.has_prev %}<a href=\"{{ .pagination.prev_url }}\">&larr; Newer</a>{% endif %}\n    <span>Page {{ .pagination.page }} of {{ .pagination.total_pages }}</span>\n    {% if .pagination.has_next %}<a href=\"{{ .pagination.next_url }}\">Older &rarr;</a>{% endif %}\n  </nav>\n  {% endif %}\n{% endblock %}\n")
+
+	try write_starter(dir, "templates/single.html", "{% extends \"base.html\" %}\n{% block main %}\n  <article>\n    <h1>{{ .title }}</h1>\n    <p class=\"meta\">{% if .date %}{{ .date | date_human }} &middot; {% endif %}{{ .reading_time | reading_label }}</p>\n    {{ .content }}\n    {% if .tags %}\n    <p class=\"tags\">{% for _, t in .tags %}<a href=\"/tags/{{ t | slug }}/\">#{{ t }}</a> {% endfor %}</p>\n    {% endif %}\n  </article>\n{% endblock %}\n")
+
+	try write_starter(dir, "static/style.css", "body { font-family: system-ui, sans-serif; max-width: 720px; margin: 2rem auto; padding: 0 1rem; line-height: 1.6; color: #1a1a1a; }\nnav { display: flex; gap: 1rem; margin-bottom: 2rem; border-bottom: 1px solid #e5e5e5; padding-bottom: 0.75rem; }\na { color: #0b57d0; text-decoration: none; }\na:hover { text-decoration: underline; }\n.meta, small { color: #666; font-size: 0.9rem; }\n.post-list { list-style: none; padding: 0; }\n.post-list li { margin-bottom: 1rem; }\n.tags a { margin-right: 0.5rem; font-size: 0.9rem; }\npre { background: #f4f4f5; padding: 1rem; overflow-x: auto; border-radius: 6px; }\n.code-block { margin: 1em 0; }\n.code-block pre { margin: 0; border-radius: 0 0 6px 6px; }\n.code-header { background: #e8e8eb; padding: 0.4rem 1rem; border-radius: 6px 6px 0 0; color: #666; font-size: 0.85rem; }\ncode { font-family: ui-monospace, monospace; font-size: 0.92em; }\nfooter { margin-top: 3rem; border-top: 1px solid #e5e5e5; color: #666; font-size: 0.85rem; }\n")
+
+	return nil
+}

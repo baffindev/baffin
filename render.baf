@@ -1,0 +1,489 @@
+import (
+	"encoding/json"
+	"html/template"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"task"
+	"unsafe"
+)
+
+pub type MemResp struct {
+	pub data         []u8
+	pub content_type str
+	pub etag         str
+}
+
+pub const live_reload_snippet str = "<script>(function(){var ws;function connect(){var p=location.protocol==='https:'?'wss://':'ws://';ws=new WebSocket(p+location.host+'/__baffin_ws');ws.onmessage=function(e){if(e.data==='css'){var ls=document.querySelectorAll('link[rel=\"stylesheet\"]');for(var i=0;i<ls.length;i++){var u=ls[i].getAttribute('href')||'';var b=u.split('?')[0];ls[i].setAttribute('href',b+'?t='+Date.now());}}else{location.reload();}};ws.onclose=function(){setTimeout(connect,400);};}connect();})();</script>"
+
+pub fn inject_live_reload(html []u8) []u8 {
+	s := str(html)
+	idx := strings.last_index_byte(s, '<')
+	// Find </body> case-insensitively near the tail.
+	lower := strings.to_lower(s)
+	b_idx := strings.index(lower, "</body>")
+	if b_idx >= 0 {
+		out := make([]u8, 0, len(html) + len(live_reload_snippet))
+		out = append(out, ...html[:b_idx])
+		out = append(out, ...live_reload_snippet)
+		out = append(out, ...html[b_idx:])
+		return out
+	}
+	_ = idx
+	out := make([]u8, 0, len(html) + len(live_reload_snippet))
+	out = append(out, ...html)
+	out = append(out, ...live_reload_snippet)
+	return out
+}
+
+pub fn content_type_for(rel str) str {
+	lower := strings.to_lower(rel)
+	if strings.has_suffix(lower, ".html") || strings.has_suffix(lower, ".htm") {
+		return "text/html; charset=utf-8"
+	}
+	if strings.has_suffix(lower, ".css") {
+		return "text/css; charset=utf-8"
+	}
+	if strings.has_suffix(lower, ".js") || strings.has_suffix(lower, ".mjs") {
+		return "application/javascript; charset=utf-8"
+	}
+	if strings.has_suffix(lower, ".json") {
+		return "application/json; charset=utf-8"
+	}
+	if strings.has_suffix(lower, ".xml") {
+		return "application/xml; charset=utf-8"
+	}
+	if strings.has_suffix(lower, ".svg") {
+		return "image/svg+xml"
+	}
+	if strings.has_suffix(lower, ".png") {
+		return "image/png"
+	}
+	if strings.has_suffix(lower, ".jpg") || strings.has_suffix(lower, ".jpeg") {
+		return "image/jpeg"
+	}
+	if strings.has_suffix(lower, ".gif") {
+		return "image/gif"
+	}
+	if strings.has_suffix(lower, ".webp") {
+		return "image/webp"
+	}
+	if strings.has_suffix(lower, ".ico") {
+		return "image/x-icon"
+	}
+	if strings.has_suffix(lower, ".woff2") {
+		return "font/woff2"
+	}
+	if strings.has_suffix(lower, ".woff") {
+		return "font/woff"
+	}
+	if strings.has_suffix(lower, ".txt") {
+		return "text/plain; charset=utf-8"
+	}
+	return "application/octet-stream"
+}
+
+fn append_xml_escaped(dst []u8, s str) []u8 {
+	out := dst
+	start := i64(0)
+	for i := i64(0); i < len(s); i++ {
+		c := s[i]
+		if c == '<' || c == '>' || c == '&' || c == '"' || c == '\'' {
+			if i > start {
+				out = append(out, ...s[start:i])
+			}
+			switch c {
+			case '<':
+				out = append(out, ..."&lt;")
+			case '>':
+				out = append(out, ..."&gt;")
+			case '&':
+				out = append(out, ..."&amp;")
+			case '"':
+				out = append(out, ..."&quot;")
+			case '\'':
+				out = append(out, ..."&apos;")
+			}
+			start = i + 1
+		}
+	}
+	if start < len(s) {
+		out = append(out, ...s[start:])
+	}
+	return out
+}
+
+pub fn render_sitemap(cfg *Config, pages []PageRecord, lists []ListJob) []u8 {
+	buf := make([]u8, 0, 1024 + (len(pages) + len(lists)) * 96)
+	buf = append(buf, ..."<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n")
+	for _, p := range pages {
+		if p.is_index {
+			continue
+		}
+		buf = append(buf, ..."  <url><loc>")
+		buf = append_xml_escaped(buf, cfg.base_url + p.url)
+		buf = append(buf, ..."</loc>")
+		if p.meta.updated != "" {
+			buf = append(buf, ..."<lastmod>")
+			buf = append_xml_escaped(buf, p.meta.updated)
+			buf = append(buf, ..."</lastmod>")
+		} else if p.meta.date != "" {
+			buf = append(buf, ..."<lastmod>")
+			buf = append_xml_escaped(buf, p.meta.date)
+			buf = append(buf, ..."</lastmod>")
+		}
+		buf = append(buf, ..."</url>\n")
+	}
+	for _, l := range lists {
+		if l.page_num > 1 {
+			continue
+		}
+		buf = append(buf, ..."  <url><loc>")
+		buf = append_xml_escaped(buf, cfg.base_url + l.url)
+		buf = append(buf, ..."</loc></url>\n")
+	}
+	buf = append(buf, ..."</urlset>\n")
+	return buf
+}
+
+pub fn render_rss(cfg *Config, pages []PageRecord) []u8 {
+	// Include up to 50 most recent non-index pages.
+	items := make([]PageRecord, 0, len(pages))
+	for _, p := range pages {
+		if !p.is_index {
+			items = append(items, p)
+		}
+	}
+	slices.sort_func(items, (a PageRecord, b PageRecord) i64 => {
+		if a.meta.date != b.meta.date {
+			return strings.compare(b.meta.date, a.meta.date)
+		}
+		return strings.compare(a.url, b.url)
+	})
+	limit := len(items)
+	if limit > 50 {
+		limit = 50
+	}
+	buf := make([]u8, 0, 1024 + limit * 256)
+	buf = append(buf, ..."<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rss version=\"2.0\">\n<channel>\n  <title>")
+	buf = append_xml_escaped(buf, cfg.title)
+	buf = append(buf, ..."</title>\n  <link>")
+	buf = append_xml_escaped(buf, cfg.base_url + "/")
+	buf = append(buf, ..."</link>\n  <description>")
+	buf = append_xml_escaped(buf, cfg.description)
+	buf = append(buf, ..."</description>\n")
+	for i := i64(0); i < limit; i++ {
+		p := items[i]
+		buf = append(buf, ..."  <item>\n    <title>")
+		buf = append_xml_escaped(buf, p.title)
+		buf = append(buf, ..."</title>\n    <link>")
+		buf = append_xml_escaped(buf, cfg.base_url + p.url)
+		buf = append(buf, ..."</link>\n    <guid>")
+		buf = append_xml_escaped(buf, cfg.base_url + p.url)
+		buf = append(buf, ..."</guid>\n")
+		if p.meta.date != "" {
+			buf = append(buf, ..."    <pubDate>")
+			buf = append_xml_escaped(buf, format_date_rfc3339(p.meta.date))
+			buf = append(buf, ..."</pubDate>\n")
+		}
+		desc := p.meta.description
+		if desc == "" {
+			desc = p.summary
+		}
+		if desc != "" {
+			buf = append(buf, ..."    <description>")
+			buf = append_xml_escaped(buf, desc)
+			buf = append(buf, ..."</description>\n")
+		}
+		buf = append(buf, ..."  </item>\n")
+	}
+	buf = append(buf, ..."</channel>\n</rss>\n")
+	return buf
+}
+
+type SearchEntry struct {
+	pub title   str
+	pub url     str
+	pub section str
+	pub date    str
+	pub summary str
+	pub tags    []str
+}
+
+pub fn render_search_json(pages []PageRecord) ([]u8, error) {
+	entries := make([]SearchEntry, 0, len(pages))
+	for _, p := range pages {
+		entries = append(entries, SearchEntry{
+			title: p.title,
+			url: p.url,
+			section: p.section,
+			date: p.meta.date,
+			summary: p.summary,
+			tags: p.meta.tags,
+		})
+	}
+	return json.marshal(&entries)
+}
+
+pub type RenderStats struct {
+	pub rendered_pages i64
+	pub rendered_lists i64
+	pub skipped_writes i64
+	pub written_files  i64
+	pub static_linked  i64
+}
+
+type RenderJob struct {
+	is_list  bool
+	idx      i64
+	out_rel  str
+	tpl_name str
+}
+
+// Executes parallel bytecode rendering and smart disk emission (or in-memory
+// capture when in_memory == true). Reuses one output buffer per worker.
+pub fn render_and_emit(
+	cfg *Config,
+	eng *TemplateEngine,
+	site_ctx *SiteCtx,
+	pages []PageRecord,
+	lists []ListJob,
+	prev_outputs map[str]u64,
+	curr_outputs map[str]u64,
+	mem_files map[str]MemResp,
+	in_memory bool,
+	write_disk bool,
+	dc *DirCache,
+) (RenderStats, error) {
+	jobs := make([]RenderJob, 0, len(pages) + len(lists))
+	for i := i64(0); i < len(pages); i++ {
+		if pages[i].is_index {
+			continue
+		}
+		jobs = append(jobs, RenderJob{
+			is_list: false,
+			idx: i,
+			out_rel: pages[i].out_rel,
+			tpl_name: pages[i].template_name,
+		})
+	}
+	for i := i64(0); i < len(lists); i++ {
+		jobs = append(jobs, RenderJob{
+			is_list: true,
+			idx: i,
+			out_rel: lists[i].out_rel,
+			tpl_name: lists[i].template_name,
+		})
+	}
+
+	if write_disk {
+		try os.mkdir_all(cfg.out_path(), 0x1ed)
+	}
+
+	nworkers := cfg.workers
+	if nworkers < 1 {
+		nworkers = 1
+	}
+	if nworkers > len(jobs) && len(jobs) > 0 {
+		nworkers = len(jobs)
+	}
+
+	out_hashes := make([]u64, len(jobs))
+	mem_blobs := make([][]u8, len(jobs))
+	w_pages := make([]i64, nworkers)
+	w_lists := make([]i64, nworkers)
+	w_skip := make([]i64, nworkers)
+	w_write := make([]i64, nworkers)
+
+	out_root := cfg.out_path()
+	if len(jobs) > 0 {
+		err := task.scope((s task.Scope) error => {
+			chunk := (len(jobs) + nworkers - 1) / nworkers
+			for w := i64(0); w < nworkers; w++ {
+				wid := w
+				lo := wid * chunk
+				hi := lo + chunk
+				if hi > len(jobs) {
+					hi = len(jobs)
+				}
+				if lo >= hi {
+					continue
+				}
+				s.spawn(() error => {
+					buf := make([]u8, 0, 64 * 1024)
+					local_pages := i64(0)
+					local_lists := i64(0)
+					local_skip := i64(0)
+					local_write := i64(0)
+
+					for ji := lo; ji < hi; ji++ {
+						job := jobs[ji]
+						var rendered []u8
+						var rerr error
+						if !job.is_list {
+							p := &pages[job.idx]
+							tpl := eng.page_tpls[job.tpl_name]
+							params_val := template.Value.obj(p.meta.params)
+							if p.meta.params == nil {
+								params_val = template.Value.obj(nil)
+							}
+							ctx := PageCtx{
+								title: p.title,
+								date: p.meta.date,
+								updated: p.meta.updated,
+								slug: p.slug,
+								url: p.url,
+								permalink: cfg.base_url + p.url,
+								section: p.section,
+								summary: p.summary,
+								description: p.meta.description,
+								content: template.html(unsafe.str_from_bytes(p.body_html)),
+								tags: p.meta.tags,
+								categories: p.meta.categories,
+								headings: p.headings,
+								word_count: p.word_count,
+								reading_time: p.reading_time,
+								draft: p.meta.draft,
+								weight: p.meta.weight,
+								prev: p.prev,
+								next: p.next,
+								params: params_val,
+								site: *site_ctx,
+							}
+							rendered, rerr = tpl.render_append(buf[:0], &ctx)
+							local_pages++
+						} else {
+							lj := &lists[job.idx]
+							tpl := eng.list_tpls[job.tpl_name]
+							params_val := template.Value.obj(lj.params)
+							if lj.params == nil {
+								params_val = template.Value.obj(nil)
+							}
+							ctx := ListCtx{
+								title: lj.title,
+								url: lj.url,
+								permalink: cfg.base_url + lj.url,
+								section: lj.section,
+								description: lj.description,
+								content: template.html(unsafe.str_from_bytes(lj.body_html)),
+								pages: lj.pages,
+								pagination: lj.pagination,
+								kind: lj.kind,
+								params: params_val,
+								site: *site_ctx,
+							}
+							rendered, rerr = tpl.render_append(buf[:0], &ctx)
+							local_lists++
+						}
+						if rerr != nil {
+							return rerr
+						}
+						buf = rendered
+						oh := hash_bytes(buf)
+						out_hashes[ji] = oh
+
+						if write_disk {
+							prev_h, had := prev_outputs[job.out_rel]
+							if had && prev_h == oh {
+								local_skip++
+							} else {
+								try write_file_fast(out_root, job.out_rel, buf)
+								local_write++
+							}
+						}
+						if in_memory {
+							if cfg.live_reload && strings.has_suffix(job.out_rel, ".html") {
+								mem_blobs[ji] = inject_live_reload(buf)
+							} else {
+								cp := make([]u8, len(buf))
+								_ = copy(cp, buf)
+								mem_blobs[ji] = cp
+							}
+						}
+					}
+					w_pages[wid] = local_pages
+					w_lists[wid] = local_lists
+					w_skip[wid] = local_skip
+					w_write[wid] = local_write
+					return nil
+				})
+			}
+			return nil
+		})
+		if err != nil {
+			return RenderStats{}, err
+		}
+	}
+
+	var stats RenderStats
+	for w := i64(0); w < nworkers; w++ {
+		stats.rendered_pages += w_pages[w]
+		stats.rendered_lists += w_lists[w]
+		stats.skipped_writes += w_skip[w]
+		stats.written_files += w_write[w]
+	}
+	for ji, job := range jobs {
+		curr_outputs[job.out_rel] = out_hashes[ji]
+		if in_memory {
+			mem_files[job.out_rel] = MemResp{
+				data: mem_blobs[ji],
+				content_type: content_type_for(job.out_rel),
+				etag: hex64_short(out_hashes[ji]),
+			}
+		}
+	}
+
+	// Auxiliary outputs: sitemap.xml, rss.xml, search.json, 404.html.
+	emit_aux := (rel str, data []u8) error => {
+		oh := hash_bytes(data)
+		curr_outputs[rel] = oh
+		if write_disk {
+			prev_h, had := prev_outputs[rel]
+			if had && prev_h == oh {
+				stats.skipped_writes++
+			} else {
+				try write_file_fast(out_root, rel, data)
+				stats.written_files++
+			}
+		}
+		if in_memory {
+			blob := data
+			if cfg.live_reload && strings.has_suffix(rel, ".html") {
+				blob = inject_live_reload(data)
+			}
+			mem_files[rel] = MemResp{
+				data: blob,
+				content_type: content_type_for(rel),
+				etag: hex64_short(oh),
+			}
+		}
+		return nil
+	}
+
+	if cfg.sitemap {
+		try emit_aux("sitemap.xml", render_sitemap(cfg, pages, lists))
+	}
+	if cfg.rss {
+		try emit_aux("rss.xml", render_rss(cfg, pages))
+	}
+	if cfg.search_index {
+		sj := try render_search_json(pages)
+		try emit_aux("search.json", sj)
+	}
+	if eng.exists("404.html") {
+		tpl404 := try eng.compile_list("404.html")
+		ctx404 := ListCtx{
+			title: "Page Not Found",
+			url: "/404.html",
+			permalink: cfg.base_url + "/404.html",
+			kind: "404",
+			site: *site_ctx,
+		}
+		b404 := try tpl404.render_bytes(&ctx404)
+		try emit_aux("404.html", b404)
+	}
+
+	_ = sync.Mutex{}
+	return stats, nil
+}

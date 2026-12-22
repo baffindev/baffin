@@ -1,0 +1,238 @@
+import (
+	"os"
+	"strings"
+	"sync"
+	"task"
+)
+
+pub type FileEntry struct {
+	pub abs_path str
+	pub rel_path str
+	pub size     i64
+	pub mtime_ns i64
+	pub is_md    bool
+}
+
+type WalkDirItem struct {
+	abs_path str
+	rel_path str
+}
+
+type WalkQueue struct {
+	mu      sync.Mutex
+	dirs    []WalkDirItem
+	next    i64
+	pending i64
+	done    bool
+	err     error
+}
+
+fn has_md_ext(name str) bool {
+	n := len(name)
+	if n < 4 {
+		return false
+	}
+	c0 := name[n - 3]
+	c1 := name[n - 2]
+	c2 := name[n - 1]
+	return c0 == '.' && (c1 == 'm' || c1 == 'M') && (c2 == 'd' || c2 == 'D')
+}
+
+fn join_rel(prefix str, name str) str {
+	if prefix == "" {
+		return name
+	}
+	return prefix + "/" + name
+}
+
+fn walk_one_dir(item WalkDirItem, out *[]FileEntry, subdirs *[]WalkDirItem) error {
+	df, err := os.open(item.abs_path)
+	if err != nil {
+		return err
+	}
+	defer df.close()
+
+	entries, rerr := df.read_dir_unsorted()
+	if rerr != nil {
+		return rerr
+	}
+
+	for _, e := range entries {
+		if len(e.name) == 0 || e.name[0] == '.' {
+			continue
+		}
+		rel := join_rel(item.rel_path, e.name)
+		abs := item.abs_path + "/" + e.name
+		if e.is_dir {
+			*subdirs = append(*subdirs, WalkDirItem{abs_path: abs, rel_path: rel})
+			continue
+		}
+		if e.is_symlink {
+			info, serr := df.stat_at(e.name)
+			if serr != nil {
+				continue
+			}
+			if info.is_dir {
+				*subdirs = append(*subdirs, WalkDirItem{abs_path: abs, rel_path: rel})
+				continue
+			}
+			*out = append(*out, FileEntry{
+				abs_path: abs,
+				rel_path: rel,
+				size: info.size,
+				mtime_ns: info.mod_time.unix_nano(),
+				is_md: has_md_ext(e.name),
+			})
+			continue
+		}
+		info, serr := df.lstat_at(e.name)
+		if serr != nil {
+			continue
+		}
+		*out = append(*out, FileEntry{
+			abs_path: abs,
+			rel_path: rel,
+			size: info.size,
+			mtime_ns: info.mod_time.unix_nano(),
+			is_md: has_md_ext(e.name),
+		})
+	}
+	return nil
+}
+
+// Walks root in parallel using unsorted dirfd reads and stat_at/lstat_at.
+// Returns an empty slice (no error) when root does not exist.
+pub fn walk_tree(root str, workers i64) ([]FileEntry, error) {
+	if !os.exists(root) {
+		return nil, nil
+	}
+	clean_root := strings.trim_suffix(root, "/")
+	if clean_root == "" {
+		clean_root = "/"
+	}
+	if workers < 1 {
+		workers = 1
+	}
+
+	var first_files []FileEntry
+	var first_dirs []WalkDirItem
+	try walk_one_dir(WalkDirItem{abs_path: clean_root, rel_path: ""}, &first_files, &first_dirs)
+
+	if len(first_dirs) == 0 || workers == 1 {
+		idx := i64(0)
+		for idx < len(first_dirs) {
+			try walk_one_dir(first_dirs[idx], &first_files, &first_dirs)
+			idx++
+		}
+		return first_files, nil
+	}
+
+	nworkers := workers
+	if nworkers > len(first_dirs) {
+		nworkers = len(first_dirs)
+	}
+
+	// Shard top-level subtrees evenly across workers; each worker walks its
+	// subtree locally with zero lock contention.
+	worker_files := make([][]FileEntry, nworkers)
+	worker_dirs := make([][]WalkDirItem, nworkers)
+	for i, d := range first_dirs {
+		slot := i % nworkers
+		worker_dirs[slot] = append(worker_dirs[slot], d)
+	}
+
+	err := task.scope((s task.Scope) error => {
+		for w := i64(0); w < nworkers; w++ {
+			wid := w
+			s.spawn(() error => {
+				dirs := worker_dirs[wid]
+				files := make([]FileEntry, 0, 64)
+				idx := i64(0)
+				for idx < len(dirs) {
+					d := dirs[idx]
+					idx++
+					try walk_one_dir(d, &files, &dirs)
+				}
+				worker_files[wid] = files
+				return nil
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	total := len(first_files)
+	for w := i64(0); w < nworkers; w++ {
+		total += len(worker_files[w])
+	}
+	all := make([]FileEntry, 0, total)
+	all = append(all, ...first_files)
+	for w := i64(0); w < nworkers; w++ {
+		all = append(all, ...worker_files[w])
+	}
+	return all, nil
+}
+
+// Fast existence-and-stat-only directory walk for the dev-server watcher.
+// Calls fn with (abs_path, rel_path, size, mtime_ns) without allocating slices.
+pub fn walk_tree_fast_hash(root str) (u64, bool, error) {
+	if !os.exists(root) {
+		return 0, false, nil
+	}
+	clean_root := strings.trim_suffix(root, "/")
+	if clean_root == "" {
+		clean_root = "/"
+	}
+	// Mix path, size, and mtime_ns. Order-independent XOR/sum so unsorted
+	// directory reads stay deterministic.
+	combined := u64(0)
+	css_only := true
+	seen_any := false
+
+	stack := []WalkDirItem{WalkDirItem{abs_path: clean_root, rel_path: ""}}
+	for len(stack) > 0 {
+		item := stack[len(stack) - 1]
+		stack = stack[:len(stack) - 1]
+
+		df, err := os.open(item.abs_path)
+		if err != nil {
+			continue
+		}
+		entries, rerr := df.read_dir_unsorted()
+		if rerr != nil {
+			_ = df.close()
+			continue
+		}
+		for _, e := range entries {
+			if len(e.name) == 0 || e.name[0] == '.' {
+				continue
+			}
+			rel := join_rel(item.rel_path, e.name)
+			abs := item.abs_path + "/" + e.name
+			if e.is_dir {
+				stack = append(stack, WalkDirItem{abs_path: abs, rel_path: rel})
+				continue
+			}
+			info, serr := df.stat_at(e.name)
+			if serr != nil {
+				continue
+			}
+			if info.is_dir {
+				stack = append(stack, WalkDirItem{abs_path: abs, rel_path: rel})
+				continue
+			}
+			seen_any = true
+			eh := hash_str(rel)
+			eh = hash_mix(eh ^ u64(info.size))
+			eh = hash_mix(eh ^ u64(info.mod_time.unix_nano()))
+			combined += eh
+			if !strings.has_suffix(strings.to_lower(e.name), ".css") {
+				css_only = false
+			}
+		}
+		_ = df.close()
+	}
+	return combined, seen_any && css_only, nil
+}

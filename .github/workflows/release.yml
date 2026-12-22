@@ -1,0 +1,104 @@
+name: Release Baffin Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build Linux (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Determine version from tag
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" == v* ]]; then
+            if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "Error: release tag '${GITHUB_REF_NAME}' must use vMAJOR.MINOR.PATCH." >&2
+              exit 1
+            fi
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="dev-${GITHUB_SHA:0:7}"
+          fi
+          echo "BAFFIN_BUILD_VERSION=$version" >> "$GITHUB_ENV"
+          printf '// Generated from GitHub tag during release build.\nconst baffin_version str = "%s"\n' "$version" > version.baf
+
+      - name: Install Baf
+        run: |
+          curl -fsSL https://baflang.dev/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Test, build, and package
+        run: |
+          baf test .
+          pkg_dir="dist/baffin-${BAFFIN_BUILD_VERSION}-linux-${{ matrix.arch }}"
+          mkdir -p "$pkg_dir"
+          baf build . --optimized --strip -o "$pkg_dir/baffin"
+          chmod 755 "$pkg_dir/baffin"
+
+          got_version="$("$pkg_dir/baffin" version)"
+          echo "$got_version"
+          if [[ "$got_version" != "baffin ${BAFFIN_BUILD_VERSION}" ]]; then
+            echo "Error: expected 'baffin ${BAFFIN_BUILD_VERSION}', got '${got_version}'." >&2
+            exit 1
+          fi
+
+          tar -C dist -czf "dist/baffin-${BAFFIN_BUILD_VERSION}-linux-${{ matrix.arch }}.tar.gz" "baffin-${BAFFIN_BUILD_VERSION}-linux-${{ matrix.arch }}"
+          ls -lh "$pkg_dir/baffin" "dist/baffin-${BAFFIN_BUILD_VERSION}-linux-${{ matrix.arch }}.tar.gz"
+
+      - name: Upload release tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: baffin-linux-${{ matrix.arch }}
+          path: dist/baffin-*.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: release-assets
+        run: |
+          sha256sum baffin-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" release-assets/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" release-assets/* \
+              --title "$GITHUB_REF_NAME" \
+              --generate-notes
+          fi

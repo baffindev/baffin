@@ -1,0 +1,241 @@
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+)
+
+const max_open_dir_fds i64 = 512
+
+pub type DirCache struct {
+	mu      sync.Mutex
+	created map[str]bool
+	fds     map[str]*os.File
+	fd_cnt  i64
+}
+
+pub fn new_dir_cache() *DirCache {
+	dc := new(DirCache)
+	dc.created = make(map[str]bool)
+	dc.fds = make(map[str]*os.File)
+	return dc
+}
+
+pub fn (dc *DirCache) close() void {
+	dc.mu.lock()
+	defer dc.mu.unlock()
+	for _, f := range dc.fds {
+		_ = f.close()
+	}
+	dc.fds = make(map[str]*os.File)
+	dc.fd_cnt = 0
+}
+
+pub fn (dc *DirCache) ensure_dir(dir str) error {
+	dc.mu.lock()
+	if dc.created[dir] or false {
+		dc.mu.unlock()
+		return nil
+	}
+	dc.mu.unlock()
+
+	try os.mkdir_all(dir, 0x1ed)
+
+	dc.mu.lock()
+	dc.created[dir] = true
+	if dc.fd_cnt < max_open_dir_fds {
+		if _, exists := dc.fds[dir]; !exists {
+			if f, err := os.open(dir); err == nil {
+				dc.fds[dir] = f
+				dc.fd_cnt++
+			}
+		}
+	}
+	dc.mu.unlock()
+	return nil
+}
+
+pub fn (dc *DirCache) precreate(out_root str, rel_paths []str) error {
+	try os.mkdir_all(out_root, 0x1ed)
+	seen := make(map[str]bool)
+	for _, rel := range rel_paths {
+		d := dir_of(rel)
+		if d == "" || d == "." {
+			continue
+		}
+		if seen[d] or false {
+			continue
+		}
+		seen[d] = true
+		abs_dir := out_root + "/" + d
+		try os.mkdir_all(abs_dir, 0x1ed)
+		dc.created[abs_dir] = true
+		if dc.fd_cnt < max_open_dir_fds {
+			if f, err := os.open(abs_dir); err == nil {
+				dc.fds[abs_dir] = f
+				dc.fd_cnt++
+			}
+		}
+	}
+	return nil
+}
+
+// Lock-free write: tries direct open first (fast path on warm builds or shared dirs),
+// then single mkdir (common cold-build path for leaf URL dirs like blog/post-0001/),
+// falling back to mkdir_all only for deeply nested missing parents.
+pub fn write_file_fast(out_root str, rel str, data []u8) error {
+	abs := out_root + "/" + rel
+	f, err := os.open_file(abs, os.o_wronly | os.o_create | os.o_trunc, 0x1a4)
+	if err != nil {
+		d := dir_of(abs)
+		if d != "" && d != "." {
+			if os.mkdir(d, 0x1ed) != nil {
+				_ = os.mkdir_all(d, 0x1ed)
+			}
+		}
+		f, err = os.open_file(abs, os.o_wronly | os.o_create | os.o_trunc, 0x1a4)
+		if err != nil {
+			return err
+		}
+	}
+	off := i64(0)
+	for off < len(data) {
+		n, werr := f.write(data[off:])
+		if werr != nil {
+			_ = f.close()
+			return werr
+		}
+		off += n
+	}
+	return f.close()
+}
+
+// Writes data to out_root/rel using a cached dirfd when available (single openat + write + close).
+pub fn (dc *DirCache) write_file(out_root str, rel str, data []u8) error {
+	d := dir_of(rel)
+	var abs_dir str
+	var base str
+	if d == "" || d == "." {
+		abs_dir = out_root
+		base = rel
+	} else {
+		abs_dir = out_root + "/" + d
+		base = rel[len(d) + 1:]
+	}
+
+	var dir_f *os.File
+	dc.mu.lock()
+	dir_f = dc.fds[abs_dir] or nil
+	already := dc.created[abs_dir] or false
+	dc.mu.unlock()
+
+	var f *os.File
+	var err error
+	if dir_f != nil {
+		f, err = dir_f.open_at(base, os.o_wronly | os.o_create | os.o_trunc, 0x1a4)
+	} else {
+		if !already {
+			try dc.ensure_dir(abs_dir)
+		}
+		f, err = os.open_file(out_root + "/" + rel, os.o_wronly | os.o_create | os.o_trunc, 0x1a4)
+	}
+	if err != nil {
+		return err
+	}
+	off := i64(0)
+	for off < len(data) {
+		n, werr := f.write(data[off:])
+		if werr != nil {
+			_ = f.close()
+			return werr
+		}
+		off += n
+	}
+	return f.close()
+}
+
+fn copy_file_buf(src str, dst str, buf []u8) error {
+	sf, err := os.open(src)
+	if err != nil {
+		return err
+	}
+	defer sf.close()
+
+	df, derr := os.open_file(dst, os.o_wronly | os.o_create | os.o_trunc, 0x1a4)
+	if derr != nil {
+		return derr
+	}
+	for {
+		n, rerr := sf.read(buf)
+		if n > 0 {
+			off := i64(0)
+			for off < n {
+				wn, werr := df.write(buf[off:n])
+				if werr != nil {
+					_ = df.close()
+					return werr
+				}
+				off += wn
+			}
+		}
+		if rerr != nil {
+			if rerr.error() == "EOF" {
+				break
+			}
+			_ = df.close()
+			return rerr
+		}
+		if n == 0 {
+			break
+		}
+	}
+	return df.close()
+}
+
+// Hardlinks src -> dst when on the same filesystem, falling back cleanly to
+// buffered copy on cross-device links or when force_copy is true.
+pub fn link_or_copy(src str, dst str, force_copy bool, buf []u8) error {
+	if !force_copy {
+		err := os.link(src, dst)
+		if err == nil {
+			return nil
+		}
+		if os.exists(dst) {
+			_ = os.remove(dst)
+			err = os.link(src, dst)
+			if err == nil {
+				return nil
+			}
+		}
+		// Any remaining failure (such as EXDEV across filesystems) falls back to copy.
+	}
+	return copy_file_buf(src, dst, buf)
+}
+
+// Removes output files that existed in the previous build manifest but are no
+// longer produced by the current build.
+pub fn prune_stale(out_root str, prev map[str]u64, curr map[str]u64) i64 {
+	removed := i64(0)
+	for rel, _ := range prev {
+		if _, keep := curr[rel]; keep {
+			continue
+		}
+		abs := filepath.join(out_root, rel)
+		if os.remove(abs) == nil {
+			removed++
+			// Attempt to clean up empty ancestor directories silently.
+			d := dir_of(rel)
+			for d != "" && d != "." {
+				if os.remove(filepath.join(out_root, d)) != nil {
+					break
+				}
+				d = dir_of(d)
+			}
+		}
+	}
+	return removed
+}
+
+pub fn is_valid_out_rel(rel str) bool {
+	return rel != "" && !strings.has_prefix(rel, "/") && !strings.contains(rel, "..")
+}

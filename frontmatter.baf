@@ -1,0 +1,515 @@
+import (
+	"encoding/toml"
+	"errors"
+	"strconv"
+	"strings"
+	"text/template"
+)
+
+pub type FrontMatter struct {
+	pub title       str
+	pub date        str
+	pub updated     str
+	pub draft       bool
+	pub slug        str
+	pub url         str
+	pub template    str
+	pub summary     str
+	pub description str
+	pub weight      i64
+	pub tags        []str
+	pub categories  []str
+	pub has_date    bool
+	pub has_weight  bool
+	pub has_draft   bool
+	pub extra_tax   map[str][]str
+	pub params      map[str]template.Value
+}
+
+// Splits leading TOML front matter delimited by `+++` lines from the body.
+// Leaves source untouched if no front matter fence is present.
+pub fn split_frontmatter(src str) (str, str, bool, error) {
+	s := src
+	if len(s) >= 3 && s[0] == 0xef && s[1] == 0xbb && s[2] == 0xbf {
+		s = s[3:]
+	}
+	if len(s) < 3 || s[0] != '+' || s[1] != '+' || s[2] != '+' {
+		return "", s, false, nil
+	}
+	pos := i64(3)
+	for pos < len(s) && (s[pos] == ' ' || s[pos] == '\t') {
+		pos++
+	}
+	if pos < len(s) && s[pos] == '\r' {
+		pos++
+	}
+	if pos >= len(s) || s[pos] != '\n' {
+		return "", s, false, nil
+	}
+	fm_start := pos + 1
+	p := fm_start
+	for p < len(s) {
+		line_start := p
+		nl := strings.index_byte(s[p:], '\n')
+		var line_end i64
+		var next_p i64
+		if nl < 0 {
+			line_end = len(s)
+			next_p = len(s)
+		} else {
+			line_end = p + nl
+			next_p = line_end + 1
+		}
+		trimmed_end := line_end
+		if trimmed_end > line_start && s[trimmed_end - 1] == '\r' {
+			trimmed_end--
+		}
+		for trimmed_end > line_start && (s[trimmed_end - 1] == ' ' || s[trimmed_end - 1] == '\t') {
+			trimmed_end--
+		}
+		if trimmed_end - line_start == 3 && s[line_start] == '+' && s[line_start + 1] == '+' && s[line_start + 2] == '+' {
+			return s[fm_start:line_start], s[next_p:], true, nil
+		}
+		p = next_p
+	}
+	return "", "", false, errors.new("unterminated TOML front matter (missing closing +++)")
+}
+
+fn is_ident_byte(c u8) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+}
+
+fn is_digit(c u8) bool {
+	return c >= '0' && c <= '9'
+}
+
+fn trim_inline_comment(val str) (str, bool) {
+	if len(val) == 0 {
+		return "", true
+	}
+	if val[0] == '"' || val[0] == '\'' {
+		q := val[0]
+		i := i64(1)
+		for i < len(val) {
+			c := val[i]
+			if q == '"' && c == '\\' {
+				return "", false
+			}
+			if c == q {
+				rest := strings.trim_space(val[i + 1:])
+				if rest != "" && rest[0] != '#' {
+					return "", false
+				}
+				return val[:i + 1], true
+			}
+			i++
+		}
+		return "", false
+	}
+	if val[0] == '[' {
+		in_q := u8(0)
+		i := i64(1)
+		for i < len(val) {
+			c := val[i]
+			if in_q != 0 {
+				if in_q == '"' && c == '\\' {
+					return "", false
+				}
+				if c == in_q {
+					in_q = 0
+				}
+			} else if c == '"' || c == '\'' {
+				in_q = c
+			} else if c == '[' || c == '{' {
+				return "", false
+			} else if c == ']' {
+				rest := strings.trim_space(val[i + 1:])
+				if rest != "" && rest[0] != '#' {
+					return "", false
+				}
+				return val[:i + 1], true
+			}
+			i++
+		}
+		return "", false
+	}
+	hash_idx := strings.index_byte(val, '#')
+	if hash_idx >= 0 {
+		return strings.trim_space(val[:hash_idx]), true
+	}
+	return strings.trim_space(val), true
+}
+
+fn parse_flat_str_array(raw str) ([]str, bool) {
+	if len(raw) < 2 || raw[0] != '[' || raw[len(raw) - 1] != ']' {
+		return nil, false
+	}
+	inner := strings.trim_space(raw[1:len(raw) - 1])
+	if inner == "" {
+		return nil, true
+	}
+	var out []str
+	i := i64(0)
+	for i < len(inner) {
+		for i < len(inner) && (inner[i] == ' ' || inner[i] == '\t') {
+			i++
+		}
+		if i >= len(inner) {
+			break
+		}
+		q := inner[i]
+		if q != '"' && q != '\'' {
+			return nil, false
+		}
+		i++
+		start := i
+		for i < len(inner) && inner[i] != q {
+			if q == '"' && inner[i] == '\\' {
+				return nil, false
+			}
+			i++
+		}
+		if i >= len(inner) {
+			return nil, false
+		}
+		out = append(out, inner[start:i])
+		i++
+		for i < len(inner) && (inner[i] == ' ' || inner[i] == '\t') {
+			i++
+		}
+		if i < len(inner) {
+			if inner[i] != ',' {
+				return nil, false
+			}
+			i++
+		}
+	}
+	return out, true
+}
+
+fn looks_like_toml_date(s str) bool {
+	return len(s) >= 10 &&
+		is_digit(s[0]) && is_digit(s[1]) && is_digit(s[2]) && is_digit(s[3]) &&
+		s[4] == '-' && is_digit(s[5]) && is_digit(s[6]) &&
+		s[7] == '-' && is_digit(s[8]) && is_digit(s[9])
+}
+
+fn ensure_params(fm *FrontMatter) void {
+	if fm.params == nil {
+		fm.params = make(map[str]template.Value)
+	}
+}
+
+fn ensure_extra_tax(fm *FrontMatter) void {
+	if fm.extra_tax == nil {
+		fm.extra_tax = make(map[str][]str)
+	}
+}
+
+fn is_extra_taxonomy(key str, taxonomies []str) bool {
+	for _, t := range taxonomies {
+		if t == key && t != "tags" && t != "categories" {
+			return true
+		}
+	}
+	return false
+}
+
+fn apply_kv_str(fm *FrontMatter, key str, val str) void {
+	switch key {
+	case "title":
+		fm.title = val
+	case "date":
+		fm.date = val
+		fm.has_date = val != ""
+	case "updated", "lastmod":
+		fm.updated = val
+	case "slug":
+		fm.slug = val
+	case "url":
+		fm.url = val
+	case "template", "layout":
+		fm.template = val
+	case "summary":
+		fm.summary = val
+	case "description":
+		fm.description = val
+	default:
+		ensure_params(fm)
+		fm.params[key] = template.Value.str(val)
+	}
+}
+
+fn apply_kv_arr(fm *FrontMatter, key str, vals []str, taxonomies []str) void {
+	if key == "tags" {
+		fm.tags = vals
+		return
+	}
+	if key == "categories" {
+		fm.categories = vals
+		return
+	}
+	if is_extra_taxonomy(key, taxonomies) {
+		ensure_extra_tax(fm)
+		fm.extra_tax[key] = vals
+		return
+	}
+	ensure_params(fm)
+	items := make([]template.Value, 0, len(vals))
+	for _, s := range vals {
+		items = append(items, template.Value.str(s))
+	}
+	fm.params[key] = template.Value.list(items)
+}
+
+// Fast zero-tree scanner for flat TOML front matter lines. Returns ok=false on
+// any complex TOML construct so the caller falls back to std/encoding/toml.
+fn parse_frontmatter_fast(fm_str str, taxonomies []str) (FrontMatter, bool) {
+	var fm FrontMatter
+	p := i64(0)
+	for p < len(fm_str) {
+		nl := strings.index_byte(fm_str[p:], '\n')
+		var line str
+		if nl < 0 {
+			line = fm_str[p:]
+			p = len(fm_str)
+		} else {
+			line = fm_str[p:p + nl]
+			p = p + nl + 1
+		}
+		line = strings.trim_space(line)
+		if line == "" || line[0] == '#' {
+			continue
+		}
+		if line[0] == '[' || line[0] == '"' || line[0] == '\'' {
+			return FrontMatter{}, false
+		}
+		eq := strings.index_byte(line, '=')
+		if eq <= 0 {
+			return FrontMatter{}, false
+		}
+		key := strings.trim_space(line[:eq])
+		if key == "" {
+			return FrontMatter{}, false
+		}
+		for i := i64(0); i < len(key); i++ {
+			if !is_ident_byte(key[i]) {
+				return FrontMatter{}, false
+			}
+		}
+		raw_val, ok := trim_inline_comment(strings.trim_space(line[eq + 1:]))
+		if !ok || raw_val == "" {
+			return FrontMatter{}, false
+		}
+		if raw_val[0] == '"' || raw_val[0] == '\'' {
+			if len(raw_val) < 2 || raw_val[len(raw_val) - 1] != raw_val[0] {
+				return FrontMatter{}, false
+			}
+			// Reject triple-quoted multiline strings.
+			if len(raw_val) >= 3 && raw_val[1] == raw_val[0] && raw_val[2] == raw_val[0] {
+				return FrontMatter{}, false
+			}
+			apply_kv_str(&fm, key, raw_val[1:len(raw_val) - 1])
+			continue
+		}
+		if raw_val[0] == '[' {
+			arr, aok := parse_flat_str_array(raw_val)
+			if !aok {
+				return FrontMatter{}, false
+			}
+			apply_kv_arr(&fm, key, arr, taxonomies)
+			continue
+		}
+		if raw_val == "true" || raw_val == "false" {
+			b := raw_val == "true"
+			if key == "draft" {
+				fm.draft = b
+				fm.has_draft = true
+			} else {
+				ensure_params(&fm)
+				fm.params[key] = template.Value.bool(b)
+			}
+			continue
+		}
+		if looks_like_toml_date(raw_val) {
+			apply_kv_str(&fm, key, raw_val)
+			continue
+		}
+		// Check plain integer.
+		is_num := true
+		start := i64(0)
+		if raw_val[0] == '-' || raw_val[0] == '+' {
+			start = 1
+		}
+		if start >= len(raw_val) {
+			is_num = false
+		}
+		for i := start; i < len(raw_val); i++ {
+			if !is_digit(raw_val[i]) {
+				is_num = false
+				break
+			}
+		}
+		if is_num {
+			n, nerr := strconv.atoi(raw_val)
+			if nerr != nil {
+				return FrontMatter{}, false
+			}
+			if key == "weight" {
+				fm.weight = n
+				fm.has_weight = true
+			} else {
+				ensure_params(&fm)
+				fm.params[key] = template.Value.int(n)
+			}
+			continue
+		}
+		return FrontMatter{}, false
+	}
+	return fm, true
+}
+
+pub fn toml_to_tpl_value(v toml.Value) template.Value {
+	switch v.kind {
+	case .none:
+		return template.Value.null
+	case .bool:
+		return template.Value.bool(v.b)
+	case .integer:
+		return template.Value.int(v.integer)
+	case .float:
+		return template.Value.float(v.float)
+	case .string, .local_date, .local_time, .local_datetime, .offset_datetime:
+		return template.Value.str(v.s)
+	case .array:
+		out := make([]template.Value, 0, len(v.arr))
+		for _, item := range v.arr {
+			out = append(out, toml_to_tpl_value(item))
+		}
+		return template.Value.list(out)
+	case .table:
+		out := make(map[str]template.Value)
+		for k, val := range v.obj {
+			out[k] = toml_to_tpl_value(val)
+		}
+		return template.Value.obj(out)
+	}
+}
+
+pub fn parse_frontmatter(fm_str str, taxonomies []str) (FrontMatter, error) {
+	if strings.trim_space(fm_str) == "" {
+		return FrontMatter{}, nil
+	}
+	if fm, ok := parse_frontmatter_fast(fm_str, taxonomies); ok {
+		return fm, nil
+	}
+	root := try toml.parse_string(fm_str)
+	if root.kind != .table {
+		return FrontMatter{}, errors.new("front matter must be a TOML table")
+	}
+	var fm FrontMatter
+	for k, v := range root.obj {
+		switch k {
+		case "title", "date", "updated", "lastmod", "slug", "url", "template", "layout", "summary", "description":
+			if v.kind == .string || v.kind == .local_date || v.kind == .local_datetime || v.kind == .offset_datetime {
+				apply_kv_str(&fm, k, v.s)
+			} else {
+				ensure_params(&fm)
+				fm.params[k] = toml_to_tpl_value(v)
+			}
+		case "draft":
+			if v.kind == .bool {
+				fm.draft = v.b
+				fm.has_draft = true
+			}
+		case "weight":
+			if v.kind == .integer {
+				fm.weight = v.integer
+				fm.has_weight = true
+			}
+		case "tags", "categories":
+			if v.kind == .array {
+				var strs []str
+				for _, el := range v.arr {
+					if el.kind == .string {
+						strs = append(strs, el.s)
+					}
+				}
+				apply_kv_arr(&fm, k, strs, taxonomies)
+			}
+		default:
+			if is_extra_taxonomy(k, taxonomies) && v.kind == .array {
+				var strs []str
+				for _, el := range v.arr {
+					if el.kind == .string {
+						strs = append(strs, el.s)
+					}
+				}
+				apply_kv_arr(&fm, k, strs, taxonomies)
+			} else {
+				ensure_params(&fm)
+				fm.params[k] = toml_to_tpl_value(v)
+			}
+		}
+	}
+	return fm, nil
+}
+
+// Extracts an optional leading YYYY-MM-DD- date prefix and stem from a filename.
+pub fn parse_filename_meta(base_no_ext str) (str, str) {
+	if len(base_no_ext) > 11 &&
+		is_digit(base_no_ext[0]) && is_digit(base_no_ext[1]) && is_digit(base_no_ext[2]) && is_digit(base_no_ext[3]) &&
+		base_no_ext[4] == '-' && is_digit(base_no_ext[5]) && is_digit(base_no_ext[6]) &&
+		base_no_ext[7] == '-' && is_digit(base_no_ext[8]) && is_digit(base_no_ext[9]) &&
+		base_no_ext[10] == '-' {
+		return base_no_ext[:10], base_no_ext[11:]
+	}
+	return "", base_no_ext
+}
+
+pub fn humanize_slug(slug str) str {
+	if slug == "" {
+		return ""
+	}
+	buf := make([]u8, 0, len(slug))
+	cap_next := true
+	for i := i64(0); i < len(slug); i++ {
+		c := slug[i]
+		if c == '-' || c == '_' {
+			if len(buf) > 0 && buf[len(buf) - 1] != ' ' {
+				buf = append(buf, ' ')
+			}
+			cap_next = true
+			continue
+		}
+		if cap_next && c >= 'a' && c <= 'z' {
+			buf = append(buf, c - 32)
+		} else {
+			buf = append(buf, c)
+		}
+		cap_next = false
+	}
+	return str(buf)
+}
+
+pub fn slugify(s str) str {
+	buf := make([]u8, 0, len(s))
+	prev_dash := true
+	for i := i64(0); i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			buf = append(buf, c + 32)
+			prev_dash = false
+		} else if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			buf = append(buf, c)
+			prev_dash = false
+		} else if !prev_dash {
+			buf = append(buf, '-')
+			prev_dash = true
+		}
+	}
+	for len(buf) > 0 && buf[len(buf) - 1] == '-' {
+		buf = buf[:len(buf) - 1]
+	}
+	return str(buf)
+}

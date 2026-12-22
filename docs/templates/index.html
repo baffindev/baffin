@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% block title %}{{ .site.title }} — Fast, Simple Static Site Generator{% endblock %}
+{% block main %}
+<section class="hero">
+  <div>
+    <h1>Static sites at native speed, with five concepts.</h1>
+    <p class="lead">
+      Baffin is a zero-reflection SSG written in Baf. Cold builds hit 10,000 pages in 207 ms
+      using 108 MiB RAM in a 2.7 MB binary.
+    </p>
+    <div class="actions">
+      <a class="btn btn-primary" href="{{ "/guide/getting-started/" | abs_url }}">Get Started</a>
+      <a class="btn" href="{{ "/guide/benchmarks/" | abs_url }}">Benchmarks</a>
+      <a class="btn" href="https://github.com/baffindev/baffin">Source</a>
+    </div>
+  </div>
+  <div>
+    <pre><code>curl -fsSL https://baffindev.github.io/baffin/install.sh | sh
+baffin init my-site
+cd my-site
+baffin serve</code></pre>
+  </div>
+</section>
+
+<section class="grid">
+  <div class="card">
+    <h3>6.5&times; Faster Than Hugo</h3>
+    <p>207 ms cold build on 10,000 pages vs 1,354 ms for Hugo v0.170.1, with 9.4&times; less memory.</p>
+  </div>
+  <div class="card">
+    <h3>Twig-Like Templates</h3>
+    <p>Explicit <code>extends</code>, <code>block</code>, <code>parent()</code>, and <code>include</code> compiled to pointer-free bytecode.</p>
+  </div>
+  <div class="card">
+    <h3>Zero-AST Markdown</h3>
+    <p>CommonMark plus GFM tables, strikethrough, task lists, autolinks, heading IDs, and TOC extraction.</p>
+  </div>
+  <div class="card">
+    <h3>In-Memory Live Reload</h3>
+    <p><code>baffin serve</code> serves rendered pages from RAM with WebSocket reload and CSS hot-swap.</p>
+  </div>
+</section>
+
+<article>
+  {{ .content }}
+</article>
+
+<h2>Documentation</h2>
+<ul class="doc-list">
+{% for _, p in .pages %}
+  <li>
+    <a href="{{ p.url | abs_url }}"><strong>{{ p.title }}</strong></a>
+    {% if p.summary %}<p>{{ p.summary }}</p>{% endif %}
+  </li>
+{% endfor %}
+</ul>
+{% endblock %}

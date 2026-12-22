@@ -1,0 +1,228 @@
+import (
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+)
+
+fn eprintln(msg str) void {
+	_, _ = os.stderr().write_string(msg + "\n")
+}
+
+fn print_usage() void {
+	fmt.println("baffin " + baffin_version + " — fast, simple static site generator")
+	fmt.println("")
+	fmt.println("Usage:")
+	fmt.println("  baffin init [dir]             Create a minimal starter site")
+	fmt.println("  baffin build [dir] [flags]    Build site into public/")
+	fmt.println("  baffin serve [dir] [flags]    Serve in memory with WebSocket live reload")
+	fmt.println("  baffin clean [dir]            Remove public/ and .baffin/")
+	fmt.println("  baffin version                Print version")
+	fmt.println("")
+	fmt.println("Flags:")
+	fmt.println("  --drafts                      Include draft pages")
+	fmt.println("  --base-url <url>              Override base_url from baffin.toml")
+	fmt.println("  --clean                       Wipe public/ before building")
+	fmt.println("  --copy-static                 Copy static assets instead of hardlinking")
+	fmt.println("  --search-index                Emit search.json")
+	fmt.println("  --stats                       Print detailed phase timings")
+	fmt.println("  --workers <n>                 Worker count (default: detected CPUs)")
+	fmt.println("  --port <n>                    Dev server port (default: 1313)")
+	fmt.println("  --write-disk                  Also write public/ during serve")
+}
+
+pub fn print_build_summary(st *BuildStats, verb str) void {
+	fmt.println(
+		verb + " " + int_to_str(st.total_pages) + " pages (" +
+			int_to_str(st.parsed_pages) + " parsed, " +
+			int_to_str(st.cache_hits) + " cached), " +
+			int_to_str(st.rendered_lists) + " lists, " +
+			int_to_str(st.static_files) + " static in " +
+			format_ms(st.total_ms),
+	)
+}
+
+fn print_detailed_stats(st *BuildStats) void {
+	fmt.println("  walk:   " + format_ms(st.walk_ms))
+	fmt.println("  static: " + format_ms(st.static_ms) + " (" + int_to_str(st.static_skipped) + " unchanged)")
+	fmt.println("  parse:  " + format_ms(st.parse_ms))
+	fmt.println("  index:  " + format_ms(st.index_ms))
+	fmt.println("  render: " + format_ms(st.render_ms) + " (" + int_to_str(st.written_files) + " written, " + int_to_str(st.skipped_writes) + " skipped)")
+	if st.pruned_files > 0 {
+		fmt.println("  pruned: " + int_to_str(st.pruned_files))
+	}
+}
+
+fn format_ms(ms f64) str {
+	tenths := i64(ms * 10.0 + 0.5)
+	whole := tenths / 10
+	frac := tenths % 10
+	return int_to_str(whole) + "." + int_to_str(frac) + " ms"
+}
+
+fn main() void {
+	args := os.args()
+	if len(args) < 2 {
+		print_usage()
+		return
+	}
+	cmd := args[1]
+	if cmd == "help" || cmd == "-h" || cmd == "--help" {
+		print_usage()
+		return
+	}
+	if cmd == "version" || cmd == "-v" || cmd == "--version" {
+		fmt.println("baffin " + baffin_version)
+		return
+	}
+
+	dir := "."
+	drafts := false
+	clean := false
+	copy_static := false
+	search_index := false
+	stats_flag := false
+	write_disk := false
+	base_url_override := ""
+	workers_override := i64(0)
+	port_override := i64(0)
+
+	i := i64(2)
+	for i < len(args) {
+		a := args[i]
+		if a == "--drafts" {
+			drafts = true
+		} else if a == "--clean" {
+			clean = true
+		} else if a == "--copy-static" {
+			copy_static = true
+		} else if a == "--search-index" {
+			search_index = true
+		} else if a == "--stats" {
+			stats_flag = true
+		} else if a == "--write-disk" {
+			write_disk = true
+		} else if a == "--base-url" && i + 1 < len(args) {
+			i++
+			base_url_override = strings.trim_suffix(args[i], "/")
+		} else if strings.has_prefix(a, "--base-url=") {
+			base_url_override = strings.trim_suffix(a[len("--base-url="):], "/")
+		} else if a == "--workers" && i + 1 < len(args) {
+			i++
+			n, err := strconv.atoi(args[i])
+			if err != nil || n < 1 {
+				eprintln("error: invalid --workers value: " + args[i])
+				os.exit(1)
+			}
+			workers_override = n
+		} else if strings.has_prefix(a, "--workers=") {
+			n, err := strconv.atoi(a[len("--workers="):])
+			if err != nil || n < 1 {
+				eprintln("error: invalid --workers value")
+				os.exit(1)
+			}
+			workers_override = n
+		} else if a == "--port" && i + 1 < len(args) {
+			i++
+			n, err := strconv.atoi(args[i])
+			if err != nil || n < 1 || n > 65535 {
+				eprintln("error: invalid --port value: " + args[i])
+				os.exit(1)
+			}
+			port_override = n
+		} else if strings.has_prefix(a, "--port=") {
+			n, err := strconv.atoi(a[len("--port="):])
+			if err != nil || n < 1 || n > 65535 {
+				eprintln("error: invalid --port value")
+				os.exit(1)
+			}
+			port_override = n
+		} else if strings.has_prefix(a, "-") {
+			eprintln("error: unknown flag: " + a)
+			os.exit(1)
+		} else {
+			dir = a
+		}
+		i++
+	}
+
+	if cmd == "init" {
+		if err := init_site(dir); err != nil {
+			eprintln("error: " + err.error())
+			os.exit(1)
+		}
+		fmt.println("initialized Baffin site in " + dir)
+		return
+	}
+
+	cfg, cerr := load_config(dir)
+	if cerr != nil {
+		eprintln("error: " + cerr.error())
+		os.exit(1)
+	}
+	if drafts {
+		cfg.drafts = true
+	}
+	if clean {
+		cfg.clean = true
+	}
+	if copy_static {
+		cfg.copy_static = true
+	}
+	if search_index {
+		cfg.search_index = true
+	}
+	if stats_flag {
+		cfg.stats = true
+	}
+	if write_disk {
+		cfg.write_disk = true
+	}
+	if base_url_override != "" {
+		cfg.base_url = base_url_override
+	}
+	if workers_override > 0 {
+		cfg.workers = workers_override
+	}
+	if port_override > 0 {
+		cfg.port = port_override
+	}
+
+	if cmd == "clean" {
+		_ = os.remove_all(cfg.out_path())
+		_ = os.remove_all(cfg.abs_path(cfg.cache_dir))
+		fmt.println("cleaned " + cfg.out + "/ and " + cfg.cache_dir + "/")
+		return
+	}
+
+	if cmd == "build" {
+		var prev CacheManifest
+		var prev_ptr *CacheManifest
+		if !cfg.clean {
+			prev = load_cache(cfg.cache_path())
+			prev_ptr = &prev
+		}
+		res, berr := build_site(&cfg, prev_ptr, false, true)
+		if berr != nil {
+			eprintln("error: " + berr.error())
+			os.exit(1)
+		}
+		print_build_summary(&res.stats, "built")
+		if cfg.stats {
+			print_detailed_stats(&res.stats)
+		}
+		return
+	}
+
+	if cmd == "serve" {
+		if err := serve_site(cfg); err != nil {
+			eprintln("error: " + err.error())
+			os.exit(1)
+		}
+		return
+	}
+
+	eprintln("error: unknown command: " + cmd)
+	print_usage()
+	os.exit(1)
+}

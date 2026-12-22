@@ -1,0 +1,2134 @@
+import "strings"
+
+// Heading records an extracted Markdown heading for TOC generation.
+pub type Heading struct {
+	pub level i64
+	pub text  str
+	pub id    str
+}
+
+// MdResult holds metadata extracted during Markdown-to-HTML rendering.
+// Rendered HTML bytes remain in scratch.out[0:html_len].
+pub type MdResult struct {
+	pub html_len     i64
+	pub headings     []Heading
+	pub first_h1     str
+	pub summary      str
+	pub word_count   i64
+	pub reading_time i64
+}
+
+type LinkRef struct {
+	url   str
+	title str
+}
+
+type Delim struct {
+	ch        u8
+	count     i64
+	orig      i64
+	out_pos   i64
+	can_open  bool
+	can_close bool
+	active    bool
+}
+
+type EmphSpan struct {
+	pos     i64
+	len     i64
+	is_open bool
+	tag     u8 // 1 = em, 2 = strong, 3 = del
+}
+
+type MdListItem struct {
+	content str
+	is_task bool
+	checked bool
+}
+
+type BlockKind enum u8 {
+	paragraph = 0
+	atx_heading
+	code_fence
+	code_indent
+	thematic_break
+	blockquote
+	list
+	table
+	html_block
+}
+
+type BlockSpan struct {
+	kind       BlockKind
+	start      i64
+	end        i64
+	level      i64
+	info_start i64
+	info_end   i64
+	aux        i64 // 1 = ordered list / task / etc.
+}
+
+type InlineToken struct {
+	kind      u8 // 0 = raw HTML slice in scratch.tmp_bytes, 1 = delim marker, 2 = plain text slice
+	start     i64
+	end       i64
+	delim_idx i64
+}
+
+// Reusable per-worker scratch buffers so Markdown compilation performs minimal
+// heap allocations across thousands of pages.
+pub type MdScratch struct {
+	pub out       []u8
+	blocks        []BlockSpan
+	delims        []Delim
+	refs          map[str]LinkRef
+	has_refs      bool
+	slugs         map[str]i64
+	has_slugs     bool
+	headings      []Heading
+	first_h1      str
+	summary_buf   []u8
+	summary_done  bool
+	has_more      bool
+	plain_buf     []u8
+	word_count    i64
+	capture_plain bool
+	in_word       bool
+	tmp_buf       []u8
+	in_toks       []InlineToken
+	aligns        []u8 // 0 = none, 1 = left, 2 = center, 3 = right
+}
+
+pub fn new_md_scratch() MdScratch {
+	return MdScratch{
+		out: make([]u8, 0, 16384),
+		blocks: make([]BlockSpan, 0, 64),
+		delims: make([]Delim, 0, 32),
+		summary_buf: make([]u8, 0, 320),
+		plain_buf: make([]u8, 0, 128),
+		tmp_buf: make([]u8, 0, 4096),
+		in_toks: make([]InlineToken, 0, 64),
+		aligns: make([]u8, 0, 16),
+	}
+}
+
+fn (s *MdScratch) reset() void {
+	s.out = s.out[:0]
+	s.blocks = s.blocks[:0]
+	s.delims = s.delims[:0]
+	if s.has_refs {
+		s.refs = nil
+		s.has_refs = false
+	}
+	if s.has_slugs {
+		s.slugs = nil
+		s.has_slugs = false
+	}
+	s.headings = nil
+	s.first_h1 = ""
+	s.summary_buf = s.summary_buf[:0]
+	s.summary_done = false
+	s.has_more = false
+	s.plain_buf = s.plain_buf[:0]
+	s.word_count = 0
+	s.capture_plain = false
+	s.in_word = false
+}
+
+// Fast HTML text escaping: scans for <, >, & and copies clean spans in bulk.
+pub fn append_html_text(dst []u8, src str) []u8 {
+	out := dst
+	start := i64(0)
+	n := len(src)
+	for i := i64(0); i < n; i++ {
+		c := src[i]
+		if c == '<' || c == '>' || c == '&' {
+			if i > start {
+				out = append(out, ...src[start:i])
+			}
+			if c == '<' {
+				out = append(out, ..."&lt;")
+			} else if c == '>' {
+				out = append(out, ..."&gt;")
+			} else {
+				out = append(out, ..."&amp;")
+			}
+			start = i + 1
+		}
+	}
+	if start < n {
+		out = append(out, ...src[start:n])
+	}
+	return out
+}
+
+// Fast HTML attribute escaping: escapes <, >, &, ", '.
+pub fn append_html_attr(dst []u8, src str) []u8 {
+	out := dst
+	start := i64(0)
+	n := len(src)
+	for i := i64(0); i < n; i++ {
+		c := src[i]
+		if c == '<' || c == '>' || c == '&' || c == '"' || c == '\'' {
+			if i > start {
+				out = append(out, ...src[start:i])
+			}
+			switch c {
+			case '<':
+				out = append(out, ..."&lt;")
+			case '>':
+				out = append(out, ..."&gt;")
+			case '&':
+				out = append(out, ..."&amp;")
+			case '"':
+				out = append(out, ..."&quot;")
+			case '\'':
+				out = append(out, ..."&#39;")
+			}
+			start = i + 1
+		}
+	}
+	if start < n {
+		out = append(out, ...src[start:n])
+	}
+	return out
+}
+
+fn is_safe_url(url str) bool {
+	u := strings.trim_space(url)
+	colon := strings.index_byte(u, ':')
+	if colon < 0 {
+		return true
+	}
+	// If '/', '?', or '#' precedes ':', it is a relative URL.
+	for i := i64(0); i < colon; i++ {
+		c := u[i]
+		if c == '/' || c == '?' || c == '#' {
+			return true
+		}
+	}
+	scheme := strings.to_lower(u[:colon])
+	return scheme == "http" || scheme == "https" || scheme == "mailto" || scheme == "tel" || scheme == "ftp"
+}
+
+fn append_url_attr(dst []u8, url str) []u8 {
+	if !is_safe_url(url) {
+		return dst
+	}
+	return append_html_attr(dst, url)
+}
+
+fn is_space_or_tab(c u8) bool {
+	return c == ' ' || c == '\t'
+}
+
+fn is_ascii_ws(c u8) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+fn is_ascii_punct(c u8) bool {
+	return (c >= '!' && c <= '/') || (c >= ':' && c <= '@') || (c >= '[' && c <= '`') || (c >= '{' && c <= '~')
+}
+
+fn is_ascii_alnum(c u8) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+fn next_line_bounds(src str, pos i64) (i64, i64, i64) {
+	nl := strings.index_byte(src[pos:], '\n')
+	if nl < 0 {
+		end := len(src)
+		if end > pos && src[end - 1] == '\r' {
+			end--
+		}
+		return pos, end, len(src)
+	}
+	line_end := pos + nl
+	next_p := line_end + 1
+	if line_end > pos && src[line_end - 1] == '\r' {
+		line_end--
+	}
+	return pos, line_end, next_p
+}
+
+// Counts leading indentation in columns (tab stops of 4) and returns (cols, byte_offset).
+fn leading_indent(line str) (i64, i64) {
+	cols := i64(0)
+	i := i64(0)
+	for i < len(line) {
+		c := line[i]
+		if c == ' ' {
+			cols++
+			i++
+		} else if c == '\t' {
+			cols += 4 - (cols % 4)
+			i++
+		} else {
+			break
+		}
+	}
+	return cols, i
+}
+
+fn is_blank_line(line str) bool {
+	for i := i64(0); i < len(line); i++ {
+		if !is_space_or_tab(line[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+fn parse_thematic_break(line str) bool {
+	cols, i := leading_indent(line)
+	if cols > 3 || i >= len(line) {
+		return false
+	}
+	ch := line[i]
+	if ch != '-' && ch != '*' && ch != '_' {
+		return false
+	}
+	count := i64(0)
+	for i < len(line) {
+		c := line[i]
+		if c == ch {
+			count++
+		} else if !is_space_or_tab(c) {
+			return false
+		}
+		i++
+	}
+	return count >= 3
+}
+
+fn parse_atx_heading(line str) (i64, i64, i64, bool) {
+	cols, i := leading_indent(line)
+	if cols > 3 || i >= len(line) || line[i] != '#' {
+		return 0, 0, 0, false
+	}
+	level := i64(0)
+	for i < len(line) && line[i] == '#' {
+		level++
+		i++
+	}
+	if level < 1 || level > 6 {
+		return 0, 0, 0, false
+	}
+	if i < len(line) && !is_space_or_tab(line[i]) {
+		return 0, 0, 0, false
+	}
+	for i < len(line) && is_space_or_tab(line[i]) {
+		i++
+	}
+	end := len(line)
+	for end > i && is_space_or_tab(line[end - 1]) {
+		end--
+	}
+	// Strip optional closing sequence of # preceded by whitespace.
+	h_end := end
+	for h_end > i && line[h_end - 1] == '#' {
+		h_end--
+	}
+	if h_end < end && (h_end == i || is_space_or_tab(line[h_end - 1])) {
+		end = h_end
+		for end > i && is_space_or_tab(line[end - 1]) {
+			end--
+		}
+	}
+	return level, i, end, true
+}
+
+fn parse_code_fence_open(line str) (u8, i64, i64, i64, bool) {
+	cols, i := leading_indent(line)
+	if cols > 3 || i >= len(line) {
+		return 0, 0, 0, 0, false
+	}
+	ch := line[i]
+	if ch != '`' && ch != '~' {
+		return 0, 0, 0, 0, false
+	}
+	count := i64(0)
+	for i < len(line) && line[i] == ch {
+		count++
+		i++
+	}
+	if count < 3 {
+		return 0, 0, 0, 0, false
+	}
+	info_s := i
+	if ch == '`' {
+		for j := info_s; j < len(line); j++ {
+			if line[j] == '`' {
+				return 0, 0, 0, 0, false
+			}
+		}
+	}
+	for info_s < len(line) && is_space_or_tab(line[info_s]) {
+		info_s++
+	}
+	info_e := len(line)
+	for info_e > info_s && is_space_or_tab(line[info_e - 1]) {
+		info_e--
+	}
+	return ch, count, info_s, info_e, true
+}
+
+// Splits a fence info string into its language and optional title="..." attribute.
+// Other attributes are ignored.
+fn parse_fence_info(info str) (str, str) {
+	lang := ""
+	title := ""
+	i := i64(0)
+	first := true
+	for i < len(info) {
+		if is_space_or_tab(info[i]) {
+			i++
+			continue
+		}
+		start := i
+		val_s := i64(-1)
+		val_e := i64(-1)
+		for i < len(info) && !is_space_or_tab(info[i]) {
+			c := info[i]
+			if (c == '"' || c == '\'') && i > start && info[i - 1] == '=' {
+				close := strings.index_byte(info[i + 1:], c)
+				if close >= 0 {
+					val_s = i + 1
+					val_e = val_s + close
+					i = val_e
+				}
+			}
+			i++
+		}
+		word := info[start:i]
+		if strings.has_prefix(word, "title=") {
+			if val_s == start + 7 {
+				title = info[val_s:val_e]
+			} else {
+				title = word[6:]
+			}
+		} else if first {
+			lang = word
+		}
+		first = false
+	}
+	return lang, strings.trim_space(title)
+}
+
+fn is_code_fence_close(line str, fence_ch u8, fence_len i64) bool {
+	cols, i := leading_indent(line)
+	if cols > 3 || i >= len(line) || line[i] != fence_ch {
+		return false
+	}
+	count := i64(0)
+	for i < len(line) && line[i] == fence_ch {
+		count++
+		i++
+	}
+	if count < fence_len {
+		return false
+	}
+	for i < len(line) {
+		if !is_space_or_tab(line[i]) {
+			return false
+		}
+		i++
+	}
+	return true
+}
+
+fn parse_setext_underline(line str) i64 {
+	cols, i := leading_indent(line)
+	if cols > 3 || i >= len(line) {
+		return 0
+	}
+	ch := line[i]
+	if ch != '=' && ch != '-' {
+		return 0
+	}
+	for i < len(line) && line[i] == ch {
+		i++
+	}
+	for i < len(line) {
+		if !is_space_or_tab(line[i]) {
+			return 0
+		}
+		i++
+	}
+	if ch == '=' {
+		return 1
+	}
+	return 2
+}
+
+// Returns (is_list, is_ordered, marker_char, content_start_byte, ordered_start_num, marker_width_cols).
+fn parse_list_marker(line str) (bool, bool, u8, i64, i64, i64) {
+	cols, i := leading_indent(line)
+	if cols > 3 || i >= len(line) {
+		return false, false, 0, 0, 0, 0
+	}
+	c := line[i]
+	if c == '-' || c == '*' || c == '+' {
+		if i + 1 < len(line) && !is_space_or_tab(line[i + 1]) {
+			return false, false, 0, 0, 0, 0
+		}
+		after := i + 1
+		ws_end := after
+		spaces := i64(0)
+		for ws_end < len(line) && is_space_or_tab(line[ws_end]) && spaces < 5 {
+			if line[ws_end] == '\t' {
+				spaces += 4
+			} else {
+				spaces++
+			}
+			ws_end++
+		}
+		if after >= len(line) || spaces >= 5 {
+			if after < len(line) {
+				return true, false, c, after + 1, 1, cols + 2
+			}
+			return true, false, c, after, 1, cols + 2
+		}
+		return true, false, c, ws_end, 1, cols + 1 + spaces
+	}
+	if c >= '0' && c <= '9' {
+		num := i64(0)
+		digits := i64(0)
+		j := i
+		for j < len(line) && line[j] >= '0' && line[j] <= '9' && digits < 9 {
+			num = num * 10 + i64(line[j] - '0')
+			j++
+			digits++
+		}
+		if digits == 0 || j >= len(line) {
+			return false, false, 0, 0, 0, 0
+		}
+		delim := line[j]
+		if delim != '.' && delim != ')' {
+			return false, false, 0, 0, 0, 0
+		}
+		after := j + 1
+		if after < len(line) && !is_space_or_tab(line[after]) {
+			return false, false, 0, 0, 0, 0
+		}
+		ws_end := after
+		spaces := i64(0)
+		for ws_end < len(line) && is_space_or_tab(line[ws_end]) && spaces < 5 {
+			if line[ws_end] == '\t' {
+				spaces += 4
+			} else {
+				spaces++
+			}
+			ws_end++
+		}
+		if after >= len(line) || spaces >= 5 {
+			if after < len(line) {
+				return true, true, delim, after + 1, num, cols + digits + 2
+			}
+			return true, true, delim, after, num, cols + digits + 2
+		}
+		return true, true, delim, ws_end, num, cols + digits + 1 + spaces
+	}
+	return false, false, 0, 0, 0, 0
+}
+
+fn is_blockquote_line(line str) (bool, i64) {
+	cols, i := leading_indent(line)
+	if cols > 3 || i >= len(line) || line[i] != '>' {
+		return false, 0
+	}
+	after := i + 1
+	if after < len(line) && line[after] == ' ' {
+		after++
+	}
+	return true, after
+}
+
+fn is_html_block_start(line str) (bool, bool) {
+	cols, i := leading_indent(line)
+	if cols > 3 || i >= len(line) || line[i] != '<' {
+		return false, false
+	}
+	rest := line[i:]
+	if strings.has_prefix(rest, "<!--") {
+		return true, true
+	}
+	if len(rest) >= 2 && rest[1] == '!' {
+		return true, false
+	}
+	j := i64(1)
+	if j < len(rest) && rest[j] == '/' {
+		j++
+	}
+	name_start := j
+	for j < len(rest) && is_ascii_alnum(rest[j]) {
+		j++
+	}
+	if j == name_start {
+		return false, false
+	}
+	tag := strings.to_lower(rest[name_start:j])
+	switch tag {
+	case "address", "article", "aside", "base", "basefont", "blockquote", "body", "caption", "center",
+		"col", "colgroup", "dd", "details", "dialog", "dir", "div", "dl", "dt", "fieldset",
+		"figcaption", "figure", "footer", "form", "frame", "frameset", "h1", "h2", "h3", "h4", "h5", "h6",
+		"head", "header", "hr", "html", "iframe", "legend", "li", "link", "main", "menu", "menuitem",
+		"nav", "noframes", "ol", "optgroup", "option", "p", "param", "pre", "script", "search",
+		"section", "style", "summary", "table", "tbody", "td", "textarea", "tfoot", "th", "thead",
+		"title", "tr", "track", "ul":
+		return true, false
+	default:
+		return false, false
+	}
+}
+
+// Reports whether line opens a <pre>, <script>, <style>, or <textarea> block. Per CommonMark
+// these run through blank lines until a closing tag.
+fn is_raw_text_html_start(line str) bool {
+	cols, i := leading_indent(line)
+	if cols > 3 || i >= len(line) || line[i] != '<' {
+		return false
+	}
+	j := i + 1
+	for j < len(line) && is_ascii_alnum(line[j]) {
+		j++
+	}
+	if j < len(line) && line[j] != '>' && !is_space_or_tab(line[j]) {
+		return false
+	}
+	switch strings.to_lower(line[i + 1:j]) {
+	case "pre", "script", "style", "textarea":
+		return true
+	default:
+		return false
+	}
+}
+
+fn has_raw_text_html_end(line str) bool {
+	if !strings.contains(line, "</") {
+		return false
+	}
+	lower := strings.to_lower(line)
+	return strings.contains(lower, "</pre>") || strings.contains(lower, "</script>") ||
+		strings.contains(lower, "</style>") || strings.contains(lower, "</textarea>")
+}
+
+fn is_more_marker(line str) bool {
+	t := strings.trim_space(line)
+	if !strings.has_prefix(t, "<!--") || !strings.has_suffix(t, "-->") {
+		return false
+	}
+	inner := strings.to_lower(strings.trim_space(t[4:len(t) - 3]))
+	return inner == "more"
+}
+
+fn normalize_ref_label(s str) str {
+	var buf []u8
+	prev_ws := true
+	for i := i64(0); i < len(s); i++ {
+		c := s[i]
+		if is_ascii_ws(c) {
+			if !prev_ws {
+				buf = append(buf, ' ')
+				prev_ws = true
+			}
+		} else {
+			if c >= 'A' && c <= 'Z' {
+				c = c + 32
+			}
+			buf = append(buf, c)
+			prev_ws = false
+		}
+	}
+	for len(buf) > 0 && buf[len(buf) - 1] == ' ' {
+		buf = buf[:len(buf) - 1]
+	}
+	return str(buf)
+}
+
+// Parses a single-line link reference definition: [label]: url "title"
+fn try_parse_link_ref(line str) (str, LinkRef, bool) {
+	cols, i := leading_indent(line)
+	if cols > 3 || i >= len(line) || line[i] != '[' {
+		return "", LinkRef{}, false
+	}
+	j := i + 1
+	for j < len(line) {
+		if line[j] == '\\' && j + 1 < len(line) {
+			j += 2
+			continue
+		}
+		if line[j] == ']' {
+			break
+		}
+		j++
+	}
+	if j >= len(line) || line[j] != ']' || j + 1 >= len(line) || line[j + 1] != ':' {
+		return "", LinkRef{}, false
+	}
+	label := normalize_ref_label(line[i + 1:j])
+	if label == "" {
+		return "", LinkRef{}, false
+	}
+	p := j + 2
+	for p < len(line) && is_space_or_tab(line[p]) {
+		p++
+	}
+	if p >= len(line) {
+		return "", LinkRef{}, false
+	}
+	var url str
+	if line[p] == '<' {
+		p++
+		u_start := p
+		for p < len(line) && line[p] != '>' {
+			p++
+		}
+		if p >= len(line) {
+			return "", LinkRef{}, false
+		}
+		url = line[u_start:p]
+		p++
+	} else {
+		u_start := p
+		for p < len(line) && !is_space_or_tab(line[p]) {
+			p++
+		}
+		url = line[u_start:p]
+	}
+	for p < len(line) && is_space_or_tab(line[p]) {
+		p++
+	}
+	title := ""
+	if p < len(line) {
+		q := line[p]
+		if q == '"' || q == '\'' || q == '(' {
+			close_q := q
+			if q == '(' {
+				close_q = ')'
+			}
+			p++
+			t_start := p
+			for p < len(line) && line[p] != close_q {
+				if line[p] == '\\' && p + 1 < len(line) {
+					p += 2
+					continue
+				}
+				p++
+			}
+			if p >= len(line) {
+				return "", LinkRef{}, false
+			}
+			title = line[t_start:p]
+			p++
+			for p < len(line) && is_space_or_tab(line[p]) {
+				p++
+			}
+			if p < len(line) {
+				return "", LinkRef{}, false
+			}
+		} else {
+			return "", LinkRef{}, false
+		}
+	}
+	return label, LinkRef{url: url, title: title}, true
+}
+
+fn count_table_cells(line str, aligns *[]u8, is_delim bool) (i64, bool) {
+	t := strings.trim_space(line)
+	if !strings.contains(t, "|") {
+		return 0, false
+	}
+	if strings.has_prefix(t, "|") {
+		t = t[1:]
+	}
+	if strings.has_suffix(t, "|") && !strings.has_suffix(t, "\\|") {
+		t = t[:len(t) - 1]
+	}
+	if is_delim && aligns != nil {
+		*aligns = (*aligns)[:0]
+	}
+	count := i64(0)
+	start := i64(0)
+	for i := i64(0); i <= len(t); i++ {
+		if i == len(t) || (t[i] == '|' && (i == 0 || t[i - 1] != '\\')) {
+			cell := strings.trim_space(t[start:i])
+			if is_delim {
+				if len(cell) == 0 {
+					return 0, false
+				}
+				left_c := cell[0] == ':'
+				right_c := cell[len(cell) - 1] == ':'
+				s := i64(0)
+				e := len(cell)
+				if left_c {
+					s++
+				}
+				if right_c && e > s {
+					e--
+				}
+				if e <= s {
+					return 0, false
+				}
+				for j := s; j < e; j++ {
+					if cell[j] != '-' {
+						return 0, false
+					}
+				}
+				if aligns != nil {
+					if left_c && right_c {
+						*aligns = append(*aligns, 2)
+					} else if left_c {
+						*aligns = append(*aligns, 1)
+					} else if right_c {
+						*aligns = append(*aligns, 3)
+					} else {
+						*aligns = append(*aligns, 0)
+					}
+				}
+			}
+			count++
+			start = i + 1
+		}
+	}
+	return count, count > 0
+}
+
+fn strip_indent_cols(line str, max_cols i64) str {
+	cols := i64(0)
+	i := i64(0)
+	for i < len(line) && cols < max_cols {
+		if line[i] == ' ' {
+			cols++
+			i++
+		} else if line[i] == '\t' {
+			step := 4 - (cols % 4)
+			cols += step
+			i++
+			if cols > max_cols {
+				return line[i:]
+			}
+		} else {
+			break
+		}
+	}
+	return line[i:]
+}
+
+// Splits a trailing explicit ID ("Title {#id}") off heading text.
+// Returns the text unchanged and "" when there is no valid ID.
+fn split_heading_id(text str) (str, str) {
+	n := len(text)
+	if n < 4 || text[n - 1] != '}' {
+		return text, ""
+	}
+	open := n - 2
+	for open >= 0 && is_heading_id_char(text[open]) {
+		open--
+	}
+	// open is now at '#', which must be preceded by '{'.
+	if open < 1 || open == n - 2 || text[open] != '#' || text[open - 1] != '{' {
+		return text, ""
+	}
+	brace := open - 1
+	if brace > 0 && !is_ascii_ws(text[brace - 1]) {
+		return text, ""
+	}
+	return strings.trim_space(text[:brace]), text[open + 1:n - 1]
+}
+
+fn is_heading_id_char(c u8) bool {
+	return is_ascii_alnum(c) || c == '-' || c == '_' || c == '.' || c == ':' || c >= 0x80
+}
+
+fn (s *MdScratch) reserve_id(id str) void {
+	if !s.has_slugs {
+		s.slugs = make(map[str]i64)
+		s.has_slugs = true
+	}
+	if _, exists := s.slugs[id]; !exists {
+		s.slugs[id] = 1
+	}
+}
+
+fn (s *MdScratch) unique_heading_id(raw_text str) str {
+	base := slugify(raw_text)
+	if base == "" {
+		base = "section"
+	}
+	if !s.has_slugs {
+		s.slugs = make(map[str]i64)
+		s.has_slugs = true
+	}
+	count, exists := s.slugs[base]
+	if !exists {
+		s.slugs[base] = 1
+		return base
+	}
+	for {
+		id := base + "-" + int_to_str(count)
+		count++
+		if _, taken := s.slugs[id]; !taken {
+			s.slugs[base] = count
+			s.slugs[id] = 1
+			return id
+		}
+	}
+	return base
+}
+
+fn int_to_str(v i64) str {
+	if v == 0 {
+		return "0"
+	}
+	neg := v < 0
+	n := v
+	if neg {
+		n = -n
+	}
+	var buf [24]u8
+	pos := 24
+	for n > 0 {
+		pos--
+		buf[pos] = u8(i64('0') + (n % 10))
+		n /= 10
+	}
+	if neg {
+		pos--
+		buf[pos] = '-'
+	}
+	return str(buf[pos:])
+}
+
+fn (s *MdScratch) count_words(text str) void {
+	for i := i64(0); i < len(text); i++ {
+		c := text[i]
+		ws := is_ascii_ws(c)
+		if ws {
+			s.in_word = false
+		} else if !s.in_word {
+			s.word_count++
+			s.in_word = true
+		}
+	}
+}
+
+fn (s *MdScratch) record_plain(text str) void {
+	if s.capture_plain {
+		s.plain_buf = append(s.plain_buf, ...text)
+	}
+	if !s.summary_done && len(s.summary_buf) < 280 {
+		s.summary_buf = append(s.summary_buf, ...text)
+	}
+}
+
+// Fast link/image destination parser: handles <url>, balanced parens, and optional title.
+fn parse_inline_link_dest(src str, open_paren i64) (str, str, i64, bool) {
+	p := open_paren + 1
+	for p < len(src) && is_ascii_ws(src[p]) {
+		p++
+	}
+	if p >= len(src) {
+		return "", "", 0, false
+	}
+	var url str
+	if src[p] == ')' {
+		return "", "", p + 1, true
+	}
+	if src[p] == '<' {
+		p++
+		u_start := p
+		for p < len(src) && src[p] != '>' && src[p] != '\n' {
+			if src[p] == '\\' && p + 1 < len(src) {
+				p += 2
+				continue
+			}
+			p++
+		}
+		if p >= len(src) || src[p] != '>' {
+			return "", "", 0, false
+		}
+		url = src[u_start:p]
+		p++
+	} else {
+		u_start := p
+		depth := i64(0)
+		for p < len(src) && !is_ascii_ws(src[p]) {
+			c := src[p]
+			if c == '\\' && p + 1 < len(src) {
+				p += 2
+				continue
+			}
+			if c == '(' {
+				depth++
+			} else if c == ')' {
+				if depth == 0 {
+					break
+				}
+				depth--
+			}
+			p++
+		}
+		url = src[u_start:p]
+	}
+	for p < len(src) && is_ascii_ws(src[p]) {
+		p++
+	}
+	title := ""
+	if p < len(src) && (src[p] == '"' || src[p] == '\'') {
+		q := src[p]
+		p++
+		t_start := p
+		for p < len(src) && src[p] != q {
+			if src[p] == '\\' && p + 1 < len(src) {
+				p += 2
+				continue
+			}
+			p++
+		}
+		if p >= len(src) {
+			return "", "", 0, false
+		}
+		title = src[t_start:p]
+		p++
+		for p < len(src) && is_ascii_ws(src[p]) {
+			p++
+		}
+	}
+	if p >= len(src) || src[p] != ')' {
+		return "", "", 0, false
+	}
+	return url, title, p + 1, true
+}
+
+fn find_matching_bracket(src str, open_idx i64) i64 {
+	depth := i64(1)
+	i := open_idx + 1
+	for i < len(src) {
+		c := src[i]
+		if c == '\\' && i + 1 < len(src) {
+			i += 2
+			continue
+		}
+		if c == '`' {
+			ticks := i64(0)
+			for i < len(src) && src[i] == '`' {
+				ticks++
+				i++
+			}
+			for i < len(src) {
+				if src[i] == '`' {
+					t2 := i64(0)
+					for i < len(src) && src[i] == '`' {
+						t2++
+						i++
+					}
+					if t2 == ticks {
+						break
+					}
+				} else {
+					i++
+				}
+			}
+			continue
+		}
+		if c == '[' {
+			depth++
+		} else if c == ']' {
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+		i++
+	}
+	return -1
+}
+
+fn (s *MdScratch) emit_inlines(src str) void {
+	s.in_word = false
+	// Fast path: if src contains no special inline trigger bytes, emit verbatim!
+	has_special := false
+	for i := i64(0); i < len(src); i++ {
+		c := src[i]
+		if c == '*' || c == '_' || c == '~' || c == '`' || c == '[' || c == '!' || c == '<' || c == '>' || c == '&' || c == '\\' || c == '\n' || c == 'h' {
+			if c != 'h' || (i + 7 <= len(src) && (strings.has_prefix(src[i:], "http://") || strings.has_prefix(src[i:], "https://"))) {
+				has_special = true
+				break
+			}
+		}
+	}
+	if !has_special {
+		trimmed := src
+		s.out = append(s.out, ...trimmed)
+		s.count_words(trimmed)
+		s.record_plain(trimmed)
+		return
+	}
+
+	// Tokenize inline content with delimiter stack for *, _, ~~.
+	start_out := len(s.out)
+	s.delims = s.delims[:0]
+	saved_tmp := s.tmp_buf
+	s.tmp_buf = saved_tmp[:0]
+	s.in_toks = s.in_toks[:0]
+
+	// Emit directly to s.out using a deferred patch pass ONLY if delimiters exist.
+	i := i64(0)
+	n := len(src)
+	run_start := i64(0)
+	flush_run := (end i64) => {
+		if end > run_start {
+			chunk := src[run_start:end]
+			s.out = append_html_text(s.out, chunk)
+			s.count_words(chunk)
+			s.record_plain(chunk)
+		}
+	}
+
+	for i < n {
+		c := src[i]
+		if c == '\\' && i + 1 < n {
+			next := src[i + 1]
+			if next == '\n' {
+				flush_run(i)
+				s.out = append(s.out, ..."<br />\n")
+				s.record_plain(" ")
+				i += 2
+				run_start = i
+				continue
+			}
+			if is_ascii_punct(next) {
+				flush_run(i)
+				lit := src[i + 1:i + 2]
+				s.out = append_html_text(s.out, lit)
+				s.count_words(lit)
+				s.record_plain(lit)
+				i += 2
+				run_start = i
+				continue
+			}
+		}
+
+		if c == '\n' {
+			// Two trailing spaces -> hard break
+			if i >= run_start + 2 && src[i - 1] == ' ' && src[i - 2] == ' ' {
+				trim_end := i - 2
+				for trim_end > run_start && src[trim_end - 1] == ' ' {
+					trim_end--
+				}
+				flush_run(trim_end)
+				s.out = append(s.out, ..."<br />\n")
+				s.record_plain(" ")
+				i++
+				run_start = i
+				continue
+			}
+		}
+
+		if c == '`' {
+			ticks := i64(0)
+			j := i
+			for j < n && src[j] == '`' {
+				ticks++
+				j++
+			}
+			found := i64(-1)
+			k := j
+			for k < n {
+				if src[k] == '`' {
+					t2 := i64(0)
+					tstart := k
+					for k < n && src[k] == '`' {
+						t2++
+						k++
+					}
+					if t2 == ticks {
+						found = tstart
+						break
+					}
+				} else {
+					k++
+				}
+			}
+			if found >= 0 {
+				flush_run(i)
+				code_txt := src[j:found]
+				// Strip one leading and trailing space if both present and not all spaces.
+				if len(code_txt) >= 2 && code_txt[0] == ' ' && code_txt[len(code_txt) - 1] == ' ' && !is_blank_line(code_txt) {
+					code_txt = code_txt[1:len(code_txt) - 1]
+				}
+				s.out = append(s.out, ..."<code>")
+				s.out = append_html_text(s.out, code_txt)
+				s.out = append(s.out, ..."</code>")
+				s.count_words(code_txt)
+				s.record_plain(code_txt)
+				i = found + ticks
+				run_start = i
+				continue
+			}
+			i = j
+			continue
+		}
+
+		if c == '!' && i + 1 < n && src[i + 1] == '[' {
+			close_b := find_matching_bracket(src, i + 1)
+			if close_b > i + 1 {
+				alt := src[i + 2:close_b]
+				if close_b + 1 < n && src[close_b + 1] == '(' {
+					url, title, after, ok := parse_inline_link_dest(src, close_b + 1)
+					if ok {
+						flush_run(i)
+						s.out = append(s.out, ..."<img src=\"")
+						s.out = append_url_attr(s.out, url)
+						s.out = append(s.out, ..."\" alt=\"")
+						s.out = append_html_attr(s.out, alt)
+						if title != "" {
+							s.out = append(s.out, ..."\" title=\"")
+							s.out = append_html_attr(s.out, title)
+						}
+						s.out = append(s.out, ..."\" />")
+						s.record_plain(alt)
+						i = after
+						run_start = i
+						continue
+					}
+				}
+				if s.has_refs {
+					var ref_label str
+					after := close_b + 1
+					if after < n && src[after] == '[' {
+						c2 := find_matching_bracket(src, after)
+						if c2 > after {
+							if c2 == after + 1 {
+								ref_label = normalize_ref_label(alt)
+							} else {
+								ref_label = normalize_ref_label(src[after + 1:c2])
+							}
+							after = c2 + 1
+						}
+					} else {
+						ref_label = normalize_ref_label(alt)
+					}
+					if ref_label != "" {
+						if ref, rok := s.refs[ref_label]; rok {
+							flush_run(i)
+							s.out = append(s.out, ..."<img src=\"")
+							s.out = append_url_attr(s.out, ref.url)
+							s.out = append(s.out, ..."\" alt=\"")
+							s.out = append_html_attr(s.out, alt)
+							if ref.title != "" {
+								s.out = append(s.out, ..."\" title=\"")
+								s.out = append_html_attr(s.out, ref.title)
+							}
+							s.out = append(s.out, ..."\" />")
+							s.record_plain(alt)
+							i = after
+							run_start = i
+							continue
+						}
+					}
+				}
+			}
+		}
+
+		if c == '[' {
+			close_b := find_matching_bracket(src, i)
+			if close_b > i {
+				label_txt := src[i + 1:close_b]
+				if close_b + 1 < n && src[close_b + 1] == '(' {
+					url, title, after, ok := parse_inline_link_dest(src, close_b + 1)
+					if ok {
+						flush_run(i)
+						s.out = append(s.out, ..."<a href=\"")
+						s.out = append_url_attr(s.out, url)
+						if title != "" {
+							s.out = append(s.out, ..."\" title=\"")
+							s.out = append_html_attr(s.out, title)
+						}
+						s.out = append(s.out, ..."\">")
+						saved_delims := len(s.delims)
+						s.emit_inlines_nested(label_txt)
+						s.delims = s.delims[:saved_delims]
+						s.out = append(s.out, ..."</a>")
+						i = after
+						run_start = i
+						continue
+					}
+				}
+				if s.has_refs {
+					var ref_label str
+					after := close_b + 1
+					matched_bracket := false
+					if after < n && src[after] == '[' {
+						c2 := find_matching_bracket(src, after)
+						if c2 > after {
+							matched_bracket = true
+							if c2 == after + 1 {
+								ref_label = normalize_ref_label(label_txt)
+							} else {
+								ref_label = normalize_ref_label(src[after + 1:c2])
+							}
+							after = c2 + 1
+						}
+					} else {
+						ref_label = normalize_ref_label(label_txt)
+					}
+					if ref_label != "" {
+						if ref, rok := s.refs[ref_label]; rok {
+							flush_run(i)
+							s.out = append(s.out, ..."<a href=\"")
+							s.out = append_url_attr(s.out, ref.url)
+							if ref.title != "" {
+								s.out = append(s.out, ..."\" title=\"")
+								s.out = append_html_attr(s.out, ref.title)
+							}
+							s.out = append(s.out, ..."\">")
+							saved_delims := len(s.delims)
+							s.emit_inlines_nested(label_txt)
+							s.delims = s.delims[:saved_delims]
+							s.out = append(s.out, ..."</a>")
+							i = after
+							run_start = i
+							continue
+						}
+					}
+					_ = matched_bracket
+				}
+			}
+		}
+
+		if c == '<' {
+			// Autolink <https://...> or <a@b.com> or inline HTML comment/tag.
+			gt := strings.index_byte(src[i + 1:], '>')
+			if gt > 0 {
+				inside := src[i + 1:i + 1 + gt]
+				if strings.has_prefix(inside, "http://") || strings.has_prefix(inside, "https://") {
+					if strings.index_byte(inside, ' ') < 0 && strings.index_byte(inside, '\n') < 0 {
+						flush_run(i)
+						s.out = append(s.out, ..."<a href=\"")
+						s.out = append_url_attr(s.out, inside)
+						s.out = append(s.out, ..."\">")
+						s.out = append_html_text(s.out, inside)
+						s.out = append(s.out, ..."</a>")
+						s.record_plain(inside)
+						s.count_words(inside)
+						i = i + gt + 2
+						run_start = i
+						continue
+					}
+				} else if strings.contains(inside, "@") && !strings.contains(inside, " ") && !strings.contains(inside, "<") {
+					flush_run(i)
+					s.out = append(s.out, ..."<a href=\"mailto:")
+					s.out = append_html_attr(s.out, inside)
+					s.out = append(s.out, ..."\">")
+					s.out = append_html_text(s.out, inside)
+					s.out = append(s.out, ..."</a>")
+					s.record_plain(inside)
+					s.count_words(inside)
+					i = i + gt + 2
+					run_start = i
+					continue
+				} else if strings.has_prefix(inside, "!--") && strings.has_suffix(inside, "--") {
+					flush_run(i)
+					s.out = append(s.out, ...src[i:i + gt + 2])
+					i = i + gt + 2
+					run_start = i
+					continue
+				} else if len(inside) > 0 && ((inside[0] >= 'a' && inside[0] <= 'z') || (inside[0] >= 'A' && inside[0] <= 'Z') || inside[0] == '/') {
+					if len(inside) == 1 || inside[0] != '/' || (inside[1] >= 'a' && inside[1] <= 'z') || (inside[1] >= 'A' && inside[1] <= 'Z') {
+						flush_run(i)
+						s.out = append(s.out, ...src[i:i + gt + 2])
+						i = i + gt + 2
+						run_start = i
+						continue
+					}
+				}
+			}
+		}
+
+		if c == 'h' && (i == 0 || is_ascii_ws(src[i - 1]) || src[i - 1] == '(') {
+			if strings.has_prefix(src[i:], "http://") || strings.has_prefix(src[i:], "https://") {
+				j := i
+				for j < n && !is_ascii_ws(src[j]) && src[j] != '<' && src[j] != '>' && src[j] != '"' {
+					j++
+				}
+				// Strip trailing punctuation like .,;:)
+				for j > i && (src[j - 1] == '.' || src[j - 1] == ',' || src[j - 1] == ';' || src[j - 1] == ':' || src[j - 1] == '!' || src[j - 1] == '?') {
+					j--
+				}
+				url := src[i:j]
+				flush_run(i)
+				s.out = append(s.out, ..."<a href=\"")
+				s.out = append_url_attr(s.out, url)
+				s.out = append(s.out, ..."\">")
+				s.out = append_html_text(s.out, url)
+				s.out = append(s.out, ..."</a>")
+				s.record_plain(url)
+				s.count_words(url)
+				i = j
+				run_start = i
+				continue
+			}
+		}
+
+		if c == '*' || c == '_' || (c == '~' && i + 1 < n && src[i + 1] == '~') {
+			j := i
+			for j < n && src[j] == c {
+				j++
+			}
+			count := j - i
+			if c == '~' && count > 2 {
+				i = j
+				continue
+			}
+			prev_ws := i == 0 || is_ascii_ws(src[i - 1])
+			prev_punct := i > 0 && is_ascii_punct(src[i - 1])
+			next_ws := j >= n || is_ascii_ws(src[j])
+			next_punct := j < n && is_ascii_punct(src[j])
+			left_flank := !next_ws && (!next_punct || prev_ws || prev_punct)
+			right_flank := !prev_ws && (!prev_punct || next_ws || next_punct)
+			can_open := left_flank
+			can_close := right_flank
+			if c == '_' {
+				can_open = left_flank && (!right_flank || prev_punct)
+				can_close = right_flank && (!left_flank || next_punct)
+			}
+			// Try matching immediately via a clean inline lookahead only when closing!
+			if can_close && len(s.delims) > 0 {
+				// Record as delimiter and let finalize_delims rewrite if needed.
+			}
+			flush_run(i)
+			d_pos := len(s.out)
+			s.out = append(s.out, ...src[i:j])
+			s.delims = append(s.delims, Delim{
+				ch: c,
+				count: count,
+				orig: count,
+				out_pos: d_pos,
+				can_open: can_open,
+				can_close: can_close,
+				active: true,
+			})
+			i = j
+			run_start = i
+			continue
+		}
+
+		i++
+	}
+	flush_run(n)
+
+	if len(s.delims) > 0 {
+		s.resolve_delims(start_out)
+	}
+}
+
+fn (s *MdScratch) emit_inlines_nested(src str) void {
+	saved := make([]Delim, len(s.delims))
+	_ = copy(saved, s.delims)
+	s.delims = s.delims[:0]
+	s.emit_inlines(src)
+	s.delims = saved
+}
+
+// Rewrites matched delimiter runs inside s.out[start_out:] into <em>, <strong>, <del>.
+// Allocates zero AST nodes; only runs on paragraphs that actually contain *, _, or ~~.
+fn (s *MdScratch) resolve_delims(start_out i64) void {
+	var spans []EmphSpan
+	nd := len(s.delims)
+	for ci := i64(0); ci < nd; ci++ {
+		if !s.delims[ci].can_close || s.delims[ci].count == 0 {
+			continue
+		}
+		ch := s.delims[ci].ch
+		for s.delims[ci].count > 0 {
+			opener := i64(-1)
+			for oi := ci - 1; oi >= 0; oi-- {
+				if !s.delims[oi].active || !s.delims[oi].can_open || s.delims[oi].ch != ch || s.delims[oi].count == 0 {
+					continue
+				}
+				if (s.delims[oi].can_close || s.delims[ci].can_open) && ch != '~' {
+					if (s.delims[oi].orig + s.delims[ci].orig) % 3 == 0 && (s.delims[oi].orig % 3 != 0 || s.delims[ci].orig % 3 != 0) {
+						continue
+					}
+				}
+				opener = oi
+				break
+			}
+			if opener < 0 {
+				break
+			}
+			use := i64(1)
+			tag := u8(1)
+			if ch == '~' {
+				if s.delims[opener].count < 2 || s.delims[ci].count < 2 {
+					break
+				}
+				use = 2
+				tag = 3
+			} else if s.delims[opener].count >= 2 && s.delims[ci].count >= 2 {
+				use = 2
+				tag = 2
+			}
+			s.delims[opener].count -= use
+			s.delims[ci].count -= use
+			open_pos := s.delims[opener].out_pos + s.delims[opener].count
+			close_pos := s.delims[ci].out_pos + (s.delims[ci].orig - s.delims[ci].count - use)
+			spans = append(spans, EmphSpan{pos: open_pos, len: use, is_open: true, tag: tag})
+			spans = append(spans, EmphSpan{pos: close_pos, len: use, is_open: false, tag: tag})
+			// Deactivate delimiters strictly between opener and closer.
+			for mid := opener + 1; mid < ci; mid++ {
+				s.delims[mid].active = false
+			}
+		}
+	}
+	if len(spans) == 0 {
+		s.delims = s.delims[:0]
+		return
+	}
+	// Insertion sort spans by byte offset (usually <= 12 spans per block).
+	for i := i64(1); i < len(spans); i++ {
+		key := spans[i]
+		j := i - 1
+		for j >= 0 && spans[j].pos > key.pos {
+			spans[j + 1] = spans[j]
+			j--
+		}
+		spans[j + 1] = key
+	}
+	// Rebuild s.out[start_out:] through s.tmp_buf.
+	s.tmp_buf = s.tmp_buf[:0]
+	cursor := start_out
+	for _, sp := range spans {
+		if sp.pos > cursor {
+			s.tmp_buf = append(s.tmp_buf, ...s.out[cursor:sp.pos])
+		}
+		if sp.is_open {
+			switch sp.tag {
+			case 1:
+				s.tmp_buf = append(s.tmp_buf, ..."<em>")
+			case 2:
+				s.tmp_buf = append(s.tmp_buf, ..."<strong>")
+			case 3:
+				s.tmp_buf = append(s.tmp_buf, ..."<del>")
+			}
+		} else {
+			switch sp.tag {
+			case 1:
+				s.tmp_buf = append(s.tmp_buf, ..."</em>")
+			case 2:
+				s.tmp_buf = append(s.tmp_buf, ..."</strong>")
+			case 3:
+				s.tmp_buf = append(s.tmp_buf, ..."</del>")
+			}
+		}
+		cursor = sp.pos + sp.len
+	}
+	if cursor < len(s.out) {
+		s.tmp_buf = append(s.tmp_buf, ...s.out[cursor:])
+	}
+	s.out = s.out[:start_out]
+	s.out = append(s.out, ...s.tmp_buf)
+	s.delims = s.delims[:0]
+}
+
+// First linear scan: collect link reference definitions (if any "[label]:" line exists).
+fn (s *MdScratch) collect_refs(src str) void {
+	if !strings.contains(src, "]:") {
+		return
+	}
+	pos := i64(0)
+	in_fence := false
+	fence_ch := u8(0)
+	fence_len := i64(0)
+	for pos < len(src) {
+		ls, le, next_p := next_line_bounds(src, pos)
+		line := src[ls:le]
+		pos = next_p
+		if in_fence {
+			if is_code_fence_close(line, fence_ch, fence_len) {
+				in_fence = false
+			}
+			continue
+		}
+		if fc, fl, _, _, ok := parse_code_fence_open(line); ok {
+			in_fence = true
+			fence_ch = fc
+			fence_len = fl
+			continue
+		}
+		if label, ref, ok := try_parse_link_ref(line); ok {
+			if !s.has_refs {
+				s.refs = make(map[str]LinkRef)
+				s.has_refs = true
+			}
+			if _, exists := s.refs[label]; !exists {
+				s.refs[label] = ref
+			}
+		}
+	}
+}
+
+// Strips blockquote and list markers so nested headings and fences can be recognised.
+fn strip_container_markers(line str) str {
+	rest := line
+	for {
+		if is_bq, off := is_blockquote_line(rest); is_bq {
+			rest = rest[off:]
+			continue
+		}
+		if is_li, _, _, off, _, _ := parse_list_marker(rest); is_li && off > 0 {
+			rest = rest[off:]
+			continue
+		}
+		break
+	}
+	return strings.trim_space(rest)
+}
+
+// Reserves explicit heading IDs up front so that generated IDs never collide with
+// one that appears later in the document.
+fn (s *MdScratch) collect_heading_ids(src str) void {
+	if !strings.contains(src, "{#") {
+		return
+	}
+	pos := i64(0)
+	in_fence := false
+	fence_ch := u8(0)
+	fence_len := i64(0)
+	in_raw := false
+	prev_id := ""
+	for pos < len(src) {
+		ls, le, next_p := next_line_bounds(src, pos)
+		line := strip_container_markers(src[ls:le])
+		pos = next_p
+		if in_fence {
+			in_fence = !is_code_fence_close(line, fence_ch, fence_len)
+			continue
+		}
+		if in_raw || is_raw_text_html_start(line) {
+			in_raw = !has_raw_text_html_end(line)
+			prev_id = ""
+			continue
+		}
+		if fc, fl, _, _, ok := parse_code_fence_open(line); ok {
+			in_fence = true
+			fence_ch = fc
+			fence_len = fl
+			prev_id = ""
+			continue
+		}
+		if _, ts, te, ok := parse_atx_heading(line); ok {
+			_, id := split_heading_id(line[ts:te])
+			if id != "" {
+				s.reserve_id(id)
+			}
+			prev_id = ""
+			continue
+		}
+		if prev_id != "" && parse_setext_underline(line) > 0 {
+			s.reserve_id(prev_id)
+		}
+		_, prev_id = split_heading_id(line)
+	}
+}
+
+// Emits a heading, using its explicit {#id} when present and a slug of its text otherwise.
+fn (s *MdScratch) emit_heading(level i64, raw str) void {
+	text, hid := split_heading_id(raw)
+	s.plain_buf = s.plain_buf[:0]
+	s.capture_plain = true
+	saved_sum := s.summary_done
+	s.summary_done = true
+	s.out = append(s.out, ..."<h")
+	s.out = append(s.out, ...int_to_str(level))
+	s.out = append(s.out, ..." id=\"")
+	// Render inlines first to capture the plain text, then insert the ID before them.
+	id_slot := len(s.out)
+	s.emit_inlines(text)
+	s.capture_plain = false
+	s.summary_done = saved_sum
+	rendered_h := make([]u8, len(s.out) - id_slot)
+	_ = copy(rendered_h, s.out[id_slot:])
+	plain_txt := strings.trim_space(str(s.plain_buf))
+	if hid == "" {
+		hid = s.unique_heading_id(plain_txt)
+	}
+	s.out = s.out[:id_slot]
+	s.out = append(s.out, ...hid)
+	s.out = append(s.out, ..."\">")
+	s.out = append(s.out, ...rendered_h)
+	s.out = append(s.out, ..."</h")
+	s.out = append(s.out, ...int_to_str(level))
+	s.out = append(s.out, ...">\n")
+	s.headings = append(s.headings, Heading{level: level, text: plain_txt, id: hid})
+	if level == 1 && s.first_h1 == "" {
+		s.first_h1 = plain_txt
+	}
+}
+
+fn (s *MdScratch) emit_table_row(line str, tag str, ncols i64) void {
+	t := strings.trim_space(line)
+	if strings.has_prefix(t, "|") {
+		t = t[1:]
+	}
+	if strings.has_suffix(t, "|") && !strings.has_suffix(t, "\\|") {
+		t = t[:len(t) - 1]
+	}
+	s.out = append(s.out, ..."<tr>")
+	col := i64(0)
+	start := i64(0)
+	for i := i64(0); i <= len(t) && col < ncols; i++ {
+		if i == len(t) || (t[i] == '|' && (i == 0 || t[i - 1] != '\\')) {
+			cell := strings.trim_space(t[start:i])
+			s.out = append(s.out, '<')
+			s.out = append(s.out, ...tag)
+			if col < len(s.aligns) {
+				switch s.aligns[col] {
+				case 1:
+					s.out = append(s.out, ..." align=\"left\"")
+				case 2:
+					s.out = append(s.out, ..." align=\"center\"")
+				case 3:
+					s.out = append(s.out, ..." align=\"right\"")
+				}
+			}
+			s.out = append(s.out, '>')
+			s.emit_inlines(cell)
+			s.out = append(s.out, ..."</")
+			s.out = append(s.out, ...tag)
+			s.out = append(s.out, '>')
+			col++
+			start = i + 1
+		}
+	}
+	for col < ncols {
+		s.out = append(s.out, '<')
+		s.out = append(s.out, ...tag)
+		s.out = append(s.out, ..."></")
+		s.out = append(s.out, ...tag)
+		s.out = append(s.out, '>')
+		col++
+	}
+	s.out = append(s.out, ..."</tr>\n")
+}
+
+fn (s *MdScratch) render_blocks(src str, tight bool) void {
+	pos := i64(0)
+	n := len(src)
+	for pos < n {
+		ls, le, next_p := next_line_bounds(src, pos)
+		line := src[ls:le]
+
+		if is_blank_line(line) {
+			pos = next_p
+			continue
+		}
+
+		if is_more_marker(line) {
+			s.summary_done = true
+			s.has_more = true
+			pos = next_p
+			continue
+		}
+
+		// Skip collected link reference definitions.
+		if s.has_refs {
+			if _, _, ok := try_parse_link_ref(line); ok {
+				pos = next_p
+				continue
+			}
+		}
+
+		// Fenced code block.
+		if fc, fl, info_s, info_e, ok := parse_code_fence_open(line); ok {
+			lang, title := parse_fence_info(line[info_s:info_e])
+			if title != "" {
+				s.out = append(s.out, ..."<div class=\"code-block\">\n<div class=\"code-header\"><span>")
+				s.out = append_html_text(s.out, title)
+				s.out = append(s.out, ..."</span></div>\n")
+			}
+			s.out = append(s.out, ..."<pre><code")
+			if lang != "" {
+				s.out = append(s.out, ..." class=\"language-")
+				s.out = append_html_attr(s.out, lang)
+				s.out = append(s.out, '"')
+			}
+			s.out = append(s.out, '>')
+			pos = next_p
+			for pos < n {
+				cs, ce, cnext := next_line_bounds(src, pos)
+				cline := src[cs:ce]
+				pos = cnext
+				if is_code_fence_close(cline, fc, fl) {
+					break
+				}
+				s.out = append_html_text(s.out, cline)
+				s.out = append(s.out, '\n')
+				s.count_words(cline)
+			}
+			s.out = append(s.out, ..."</code></pre>\n")
+			if title != "" {
+				s.out = append(s.out, ..."</div>\n")
+			}
+			continue
+		}
+
+		// ATX heading.
+		if lvl, ts, te, ok := parse_atx_heading(line); ok {
+			s.emit_heading(lvl, line[ts:te])
+			pos = next_p
+			continue
+		}
+
+		// Thematic break.
+		if parse_thematic_break(line) {
+			s.out = append(s.out, ..."<hr />\n")
+			pos = next_p
+			continue
+		}
+
+		// Indented code block.
+		cols, _ := leading_indent(line)
+		if cols >= 4 {
+			s.out = append(s.out, ..."<pre><code>")
+			for pos < n {
+				cs, ce, cnext := next_line_bounds(src, pos)
+				cline := src[cs:ce]
+				if is_blank_line(cline) {
+					// Keep blank line only if another indented line follows.
+					look := cnext
+					more := false
+					for look < n {
+						ms, me, mnext := next_line_bounds(src, look)
+						mline := src[ms:me]
+						if is_blank_line(mline) {
+							look = mnext
+							continue
+						}
+						mc, _ := leading_indent(mline)
+						more = mc >= 4
+						break
+					}
+					if !more {
+						pos = cnext
+						break
+					}
+					s.out = append(s.out, '\n')
+					pos = cnext
+					continue
+				}
+				ccols, _ := leading_indent(cline)
+				if ccols < 4 {
+					break
+				}
+				stripped := strip_indent_cols(cline, 4)
+				s.out = append_html_text(s.out, stripped)
+				s.out = append(s.out, '\n')
+				s.count_words(stripped)
+				pos = cnext
+			}
+			s.out = append(s.out, ..."</code></pre>\n")
+			continue
+		}
+
+		// Blockquote.
+		if is_bq, _ := is_blockquote_line(line); is_bq {
+			var bq_buf []u8
+			for pos < n {
+				bs, be, bnext := next_line_bounds(src, pos)
+				bline := src[bs:be]
+				if ok_b, off := is_blockquote_line(bline); ok_b {
+					bq_buf = append(bq_buf, ...bline[off:])
+					bq_buf = append(bq_buf, '\n')
+					pos = bnext
+				} else {
+					break
+				}
+			}
+			s.out = append(s.out, ..."<blockquote>\n")
+			s.render_blocks(str(bq_buf), false)
+			s.out = append(s.out, ..."</blockquote>\n")
+			continue
+		}
+
+		// List (unordered / ordered + GFM task lists).
+		if is_li, is_ord, marker, first_off, start_num, _ := parse_list_marker(line); is_li {
+			if is_ord {
+				if start_num != 1 {
+					s.out = append(s.out, ..."<ol start=\"")
+					s.out = append(s.out, ...int_to_str(start_num))
+					s.out = append(s.out, ..."\">\n")
+				} else {
+					s.out = append(s.out, ..."<ol>\n")
+				}
+			} else {
+				s.out = append(s.out, ..."<ul>\n")
+			}
+			var items []MdListItem
+			has_blank_between := false
+			saw_blank := false
+			for pos < n {
+				is_s, is_e, i_next := next_line_bounds(src, pos)
+				iline := src[is_s:is_e]
+				if is_blank_line(iline) {
+					saw_blank = true
+					pos = i_next
+					continue
+				}
+				m_ok, m_ord, m_ch, m_off, _, m_width := parse_list_marker(iline)
+				if !m_ok || m_ord != is_ord || m_ch != marker {
+					break
+				}
+				if saw_blank {
+					has_blank_between = true
+					saw_blank = false
+				}
+				var item_buf []u8
+				first_line := iline[m_off:]
+				is_task := false
+				checked := false
+				if !is_ord && len(first_line) >= 3 && first_line[0] == '[' && first_line[2] == ']' {
+					st := first_line[1]
+					if (st == ' ' || st == 'x' || st == 'X') && (len(first_line) == 3 || is_space_or_tab(first_line[3])) {
+						is_task = true
+						checked = st == 'x' || st == 'X'
+						if len(first_line) > 3 {
+							first_line = first_line[4:]
+						} else {
+							first_line = ""
+						}
+					}
+				}
+				item_buf = append(item_buf, ...first_line)
+				item_buf = append(item_buf, '\n')
+				pos = i_next
+				// Gather continuation lines indented to >= m_width (or lazy non-block continuation).
+				for pos < n {
+					cs, ce, cnext := next_line_bounds(src, pos)
+					cline := src[cs:ce]
+					if is_blank_line(cline) {
+						// Peek ahead to see if next non-blank line continues this item.
+						look := cnext
+						cont := false
+						for look < n {
+							ls2, le2, ln2 := next_line_bounds(src, look)
+							ll := src[ls2:le2]
+							if is_blank_line(ll) {
+								look = ln2
+								continue
+							}
+							lc, _ := leading_indent(ll)
+							cont = lc >= m_width
+							break
+						}
+						if !cont {
+							break
+						}
+						item_buf = append(item_buf, '\n')
+						pos = cnext
+						continue
+					}
+					ccols, _ := leading_indent(cline)
+					if ccols >= m_width {
+						item_buf = append(item_buf, ...strip_indent_cols(cline, m_width))
+						item_buf = append(item_buf, '\n')
+						pos = cnext
+						continue
+					}
+					if cm, _, _, _, _, _ := parse_list_marker(cline); cm {
+						break
+					}
+					if parse_thematic_break(cline) {
+						break
+					}
+					if _, _, _, hok := parse_atx_heading(cline); hok {
+						break
+					}
+					if _, _, _, _, fok := parse_code_fence_open(cline); fok {
+						break
+					}
+					if bqok, _ := is_blockquote_line(cline); bqok {
+						break
+					}
+					// Lazy continuation line.
+					item_buf = append(item_buf, ...strings.trim_space(cline))
+					item_buf = append(item_buf, '\n')
+					pos = cnext
+				}
+				items = append(items, MdListItem{content: str(item_buf), is_task: is_task, checked: checked})
+			}
+			item_tight := !has_blank_between
+			for _, it := range items {
+				s.out = append(s.out, ..."<li>")
+				if it.is_task {
+					if it.checked {
+						s.out = append(s.out, ..."<input type=\"checkbox\" checked disabled /> ")
+					} else {
+						s.out = append(s.out, ..."<input type=\"checkbox\" disabled /> ")
+					}
+				}
+				s.render_blocks(it.content, item_tight)
+				s.out = append(s.out, ..."</li>\n")
+			}
+			if is_ord {
+				s.out = append(s.out, ..."</ol>\n")
+			} else {
+				s.out = append(s.out, ..."</ul>\n")
+			}
+			_ = first_off
+			continue
+		}
+
+		// HTML block.
+		if is_html, is_comment := is_html_block_start(line); is_html {
+			is_raw := is_raw_text_html_start(line)
+			for pos < n {
+				hs, he, hnext := next_line_bounds(src, pos)
+				hline := src[hs:he]
+				pos = hnext
+				if !is_comment && !is_raw && is_blank_line(hline) {
+					break
+				}
+				s.out = append(s.out, ...hline)
+				s.out = append(s.out, '\n')
+				if is_comment && strings.contains(hline, "-->") {
+					break
+				}
+				if is_raw && has_raw_text_html_end(hline) {
+					break
+				}
+			}
+			continue
+		}
+
+		// GFM pipe table (requires delimiter row on next line).
+		if strings.contains(line, "|") && next_p < n {
+			ds, de, dnext := next_line_bounds(src, next_p)
+			dline := src[ds:de]
+			hcols, hok := count_table_cells(line, nil, false)
+			dcols, dok := count_table_cells(dline, &s.aligns, true)
+			if hok && dok && hcols == dcols {
+				s.out = append(s.out, ..."<table>\n<thead>\n")
+				s.emit_table_row(line, "th", hcols)
+				s.out = append(s.out, ..."</thead>\n<tbody>\n")
+				pos = dnext
+				for pos < n {
+					rs, re, rnext := next_line_bounds(src, pos)
+					rline := src[rs:re]
+					if is_blank_line(rline) || !strings.contains(rline, "|") {
+						break
+					}
+					s.emit_table_row(rline, "td", hcols)
+					pos = rnext
+				}
+				s.out = append(s.out, ..."</tbody>\n</table>\n")
+				continue
+			}
+		}
+
+		// Paragraph (or setext heading if followed by === / ---).
+		p_start := ls
+		p_end := le
+		pos = next_p
+		setext_lvl := i64(0)
+		for pos < n {
+			ns, ne, nnext := next_line_bounds(src, pos)
+			nline := src[ns:ne]
+			if is_blank_line(nline) {
+				break
+			}
+			if sl := parse_setext_underline(nline); sl > 0 {
+				setext_lvl = sl
+				pos = nnext
+				break
+			}
+			if _, _, _, hok := parse_atx_heading(nline); hok {
+				break
+			}
+			if _, _, _, _, fok := parse_code_fence_open(nline); fok {
+				break
+			}
+			if bqok, _ := is_blockquote_line(nline); bqok {
+				break
+			}
+			if parse_thematic_break(nline) {
+				break
+			}
+			if l_ok, _, _, _, _, _ := parse_list_marker(nline); l_ok {
+				break
+			}
+			if is_more_marker(nline) {
+				break
+			}
+			p_end = ne
+			pos = nnext
+		}
+		para := strings.trim_space(src[p_start:p_end])
+		if setext_lvl > 0 {
+			s.emit_heading(setext_lvl, para)
+			continue
+		}
+		if tight {
+			s.emit_inlines(para)
+		} else {
+			s.out = append(s.out, ..."<p>")
+			s.emit_inlines(para)
+			s.out = append(s.out, ..."</p>\n")
+		}
+		if !s.has_more && !s.summary_done && len(s.summary_buf) > 0 {
+			s.summary_done = true
+		}
+	}
+}
+
+fn finalize_summary(raw []u8) str {
+	s := strings.trim_space(str(raw))
+	if len(s) <= 240 {
+		return normalize_summary_ws(s)
+	}
+	cut := i64(240)
+	for cut > 160 && !is_ascii_ws(s[cut]) {
+		cut--
+	}
+	return normalize_summary_ws(s[:cut]) + "..."
+}
+
+fn normalize_summary_ws(s str) str {
+	var buf []u8
+	prev_ws := false
+	for i := i64(0); i < len(s); i++ {
+		c := s[i]
+		if is_ascii_ws(c) {
+			if !prev_ws && len(buf) > 0 {
+				buf = append(buf, ' ')
+				prev_ws = true
+			}
+		} else {
+			buf = append(buf, c)
+			prev_ws = false
+		}
+	}
+	return strings.trim_space(str(buf))
+}
+
+// Renders Markdown src into scratch.out and returns extracted metadata.
+pub fn render_markdown(s *MdScratch, src str) MdResult {
+	s.reset()
+	s.collect_refs(src)
+	s.collect_heading_ids(src)
+	s.render_blocks(src, false)
+	rt := i64(0)
+	if s.word_count > 0 {
+		rt = (s.word_count + 199) / 200
+	}
+	return MdResult{
+		html_len: len(s.out),
+		headings: s.headings,
+		first_h1: s.first_h1,
+		summary: finalize_summary(s.summary_buf),
+		word_count: s.word_count,
+		reading_time: rt,
+	}
+}

@@ -1,0 +1,1073 @@
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"task"
+	"text/template"
+	"time"
+)
+
+pub type PageRecord struct {
+	pub rel_path      str
+	pub abs_path      str
+	pub size          i64
+	pub mtime_ns      i64
+	pub src_hash      u64
+	pub meta          FrontMatter
+	pub title         str
+	pub slug          str
+	pub section       str
+	pub url           str
+	pub out_rel       str
+	pub is_index      bool
+	pub template_name str
+	pub body_html     []u8
+	pub headings      []Heading
+	pub first_h1      str
+	pub summary       str
+	pub word_count    i64
+	pub reading_time  i64
+	pub prev          *PageLink
+	pub next          *PageLink
+	pub from_cache    bool
+}
+
+pub type ListJob struct {
+	pub kind          str // "index", "section", "taxonomy", "term"
+	pub title         str
+	pub section       str
+	pub url           str
+	pub out_rel       str
+	pub description   str
+	pub body_html     []u8
+	pub params        map[str]template.Value
+	pub template_name str
+	pub pages         []PageLink
+	pub pagination    PaginatorCtx
+	pub page_num      i64
+}
+
+pub type BuildStats struct {
+	pub total_pages    i64
+	pub cache_hits     i64
+	pub parsed_pages   i64
+	pub rendered_pages i64
+	pub rendered_lists i64
+	pub written_files  i64
+	pub skipped_writes i64
+	pub static_files   i64
+	pub static_skipped i64
+	pub pruned_files   i64
+	pub walk_ms        f64
+	pub parse_ms       f64
+	pub index_ms       f64
+	pub render_ms      f64
+	pub static_ms      f64
+	pub total_ms       f64
+}
+
+pub type BuildResult struct {
+	pub stats      BuildStats
+	pub cache      CacheManifest
+	pub mem_files  map[str]MemResp
+	pub static_map map[str]str // url path ("/style.css") -> abs path on disk
+}
+
+fn compute_config_hash(cfg *Config) u64 {
+	h := hash_str(cfg.raw_toml)
+	h = hash_mix(h ^ hash_str(cfg.base_url))
+	h = hash_mix(h ^ hash_str(cfg.title))
+	if cfg.drafts {
+		h = hash_mix(h ^ u64(0x1111))
+	}
+	if cfg.rss {
+		h = hash_mix(h ^ u64(0x2222))
+	}
+	if cfg.sitemap {
+		h = hash_mix(h ^ u64(0x4444))
+	}
+	if cfg.search_index {
+		h = hash_mix(h ^ u64(0x8888))
+	}
+	h = hash_mix(h ^ u64(cfg.paginate))
+	for _, t := range cfg.taxonomies {
+		h = hash_mix(h ^ hash_str(t))
+	}
+	return h
+}
+
+// Derives (is_index, section, slug, url, out_rel) from a content-relative .md path.
+fn derive_route(rel_path str, fm *FrontMatter, fn_slug str) (bool, str, str, str, str) {
+	no_ext := rel_path[:len(rel_path) - 3]
+	dir := ""
+	base := no_ext
+	slash := strings.last_index_byte(no_ext, '/')
+	if slash >= 0 {
+		dir = no_ext[:slash]
+		base = no_ext[slash + 1:]
+	}
+
+	is_index := base == "index"
+	slug := fn_slug
+	if fm.slug != "" {
+		slug = slugify(fm.slug)
+	}
+	if is_index {
+		slug = ""
+	}
+	section := dir
+	if !is_index && dir != "" {
+		section = dir
+	}
+
+	var url str
+	if fm.url != "" {
+		u := strings.trim_space(fm.url)
+		if !strings.has_prefix(u, "/") {
+			u = "/" + u
+		}
+		if !strings.has_suffix(u, "/") {
+			u = u + "/"
+		}
+		url = u
+	} else if is_index {
+		if dir == "" {
+			url = "/"
+		} else {
+			url = "/" + dir + "/"
+		}
+	} else {
+		if dir == "" {
+			url = "/" + slug + "/"
+		} else {
+			url = "/" + dir + "/" + slug + "/"
+		}
+	}
+
+	out_rel := "index.html"
+	if url != "/" {
+		out_rel = strings.trim_prefix(url, "/") + "index.html"
+	}
+	return is_index, section, slug, url, out_rel
+}
+
+fn page_to_link(p *PageRecord) PageLink {
+	return PageLink{
+		title: p.title,
+		url: p.url,
+		date: p.meta.date,
+		summary: p.summary,
+		tags: p.meta.tags,
+		section: p.section,
+		reading_time: p.reading_time,
+		weight: p.meta.weight,
+	}
+}
+
+fn compare_pages(a PageRecord, b PageRecord) i64 {
+	// Weighted items (weight != 0) come first, ordered ascending.
+	a_w := a.meta.weight != 0
+	b_w := b.meta.weight != 0
+	if a_w && !b_w {
+		return -1
+	}
+	if !a_w && b_w {
+		return 1
+	}
+	if a_w && b_w && a.meta.weight != b.meta.weight {
+		if a.meta.weight < b.meta.weight {
+			return -1
+		}
+		return 1
+	}
+	// Unweighted (or tied weight): date descending, then URL ascending.
+	if a.meta.date != b.meta.date {
+		return strings.compare(b.meta.date, a.meta.date)
+	}
+	return strings.compare(a.url, b.url)
+}
+
+fn compare_links(a PageLink, b PageLink) i64 {
+	a_w := a.weight != 0
+	b_w := b.weight != 0
+	if a_w && !b_w {
+		return -1
+	}
+	if !a_w && b_w {
+		return 1
+	}
+	if a_w && b_w && a.weight != b.weight {
+		if a.weight < b.weight {
+			return -1
+		}
+		return 1
+	}
+	if a.date != b.date {
+		return strings.compare(b.date, a.date)
+	}
+	return strings.compare(a.url, b.url)
+}
+
+fn paginate_jobs(
+	base_url str,
+	kind str,
+	title str,
+	section str,
+	description str,
+	body_html []u8,
+	params map[str]template.Value,
+	tpl_name str,
+	items []PageLink,
+	page_size i64,
+) []ListJob {
+	if page_size <= 0 {
+		page_size = len(items)
+		if page_size <= 0 {
+			page_size = 1
+		}
+	}
+	total_pages := (len(items) + page_size - 1) / page_size
+	if total_pages < 1 {
+		total_pages = 1
+	}
+	out := make([]ListJob, 0, total_pages)
+	for pg := i64(1); pg <= total_pages; pg++ {
+		start := (pg - 1) * page_size
+		end := start + page_size
+		if end > len(items) {
+			end = len(items)
+		}
+		var slice []PageLink
+		if start < len(items) {
+			slice = items[start:end]
+		}
+		u := base_url
+		if pg > 1 {
+			u = base_url + "page/" + int_to_str(pg) + "/"
+		}
+		out_rel := "index.html"
+		if u != "/" {
+			out_rel = strings.trim_prefix(u, "/") + "index.html"
+		}
+		prev_url := ""
+		if pg == 2 {
+			prev_url = base_url
+		} else if pg > 2 {
+			prev_url = base_url + "page/" + int_to_str(pg - 1) + "/"
+		}
+		next_url := ""
+		if pg < total_pages {
+			next_url = base_url + "page/" + int_to_str(pg + 1) + "/"
+		}
+		out = append(out, ListJob{
+			kind: kind,
+			title: title,
+			section: section,
+			url: u,
+			out_rel: out_rel,
+			description: description,
+			body_html: body_html,
+			params: params,
+			template_name: tpl_name,
+			pages: slice,
+			pagination: PaginatorCtx{
+				page: pg,
+				total_pages: total_pages,
+				prev_url: prev_url,
+				next_url: next_url,
+				has_prev: pg > 1,
+				has_next: pg < total_pages,
+			},
+			page_num: pg,
+		})
+	}
+	return out
+}
+
+fn elapsed_ms(start_ns i64) f64 {
+	return f64(time.monotonic_now() - start_ns) / 1000000.0
+}
+
+fn read_file_reuse(path str, size_hint i64, buf []u8) ([]u8, error) {
+	f, err := os.open(path)
+	if err != nil {
+		return buf, err
+	}
+	defer f.close()
+
+	need := size_hint + 1
+	if need < 64 {
+		need = 64
+	}
+	if cap(buf) < need {
+		buf = make([]u8, 0, need)
+	}
+	out := buf[:0]
+	for {
+		if len(out) == cap(out) {
+			next_cap := cap(out) * 2
+			if next_cap < 4096 {
+				next_cap = 4096
+			}
+			nb := make([]u8, len(out), next_cap)
+			_ = copy(nb, out)
+			out = nb
+		}
+		n, rerr := f.read(out[len(out):cap(out)])
+		if n > 0 {
+			out = out[:len(out) + n]
+		}
+		if rerr != nil {
+			if rerr.error() == "EOF" {
+				break
+			}
+			return out, rerr
+		}
+		if n == 0 {
+			break
+		}
+	}
+	return out, nil
+}
+
+fn get_tax_values(fm *FrontMatter, tax_name str) []str {
+	if tax_name == "tags" {
+		return fm.tags
+	}
+	if tax_name == "categories" {
+		return fm.categories
+	}
+	if fm.extra_tax == nil {
+		return nil
+	}
+	return fm.extra_tax[tax_name] or nil
+}
+
+pub fn build_site(cfg *Config, prev *CacheManifest, in_memory bool, write_disk bool) (BuildResult, error) {
+	t_total := time.monotonic_now()
+	var stats BuildStats
+	next_cache := new_cache_manifest()
+	next_cache.config_hash = compute_config_hash(cfg)
+
+	if cfg.clean && write_disk {
+		_ = os.remove_all(cfg.out_path())
+	}
+
+	// Phase 1: Load data dir + templates.
+	data_val, data_hash, derr := load_data_dir(cfg.data_path())
+	if derr != nil {
+		return BuildResult{}, derr
+	}
+	next_cache.data_hash = data_hash
+
+	// Phase 2: Parallel dirfd walk of content/ and static/.
+	t_walk := time.monotonic_now()
+	var content_entries []FileEntry
+	var static_entries []FileEntry
+	walk_err := task.scope((s task.Scope) error => {
+		s.spawn(() error => {
+			ce, err := walk_tree(cfg.content_path(), cfg.workers)
+			if err != nil {
+				return err
+			}
+			content_entries = ce
+			return nil
+		})
+		s.spawn(() error => {
+			se, err := walk_tree(cfg.static_path(), cfg.workers)
+			if err != nil {
+				return err
+			}
+			static_entries = se
+			return nil
+		})
+		return nil
+	})
+	if walk_err != nil {
+		return BuildResult{}, walk_err
+	}
+	stats.walk_ms = elapsed_ms(t_walk)
+
+	md_files := make([]FileEntry, 0, len(content_entries))
+	colocated := make([]FileEntry, 0, 16)
+	for _, e := range content_entries {
+		if e.is_md {
+			md_files = append(md_files, e)
+		} else {
+			colocated = append(colocated, e)
+		}
+	}
+
+	// Build static file hash lookup (for asset_url filter) & copy/hardlink unchanged check.
+	t_static := time.monotonic_now()
+	asset_hashes := make(map[str]str)
+	static_map := make(map[str]str)
+	out_root := cfg.out_path()
+	dc := new_dir_cache()
+	defer dc.close()
+
+	static_all := make([]FileEntry, 0, len(static_entries) + len(colocated))
+	static_all = append(static_all, ...static_entries)
+	static_all = append(static_all, ...colocated)
+
+	if write_disk && len(static_all) > 0 {
+		rels := make([]str, 0, len(static_all))
+		for _, sf := range static_all {
+			rels = append(rels, sf.rel_path)
+		}
+		try dc.precreate(out_root, rels)
+	}
+
+	// Hash/copy static files.
+	static_work := make([]CachedStatic, len(static_all))
+	static_skip_flags := make([]bool, len(static_all))
+	s_workers := cfg.workers
+	if s_workers < 1 {
+		s_workers = 1
+	}
+	if s_workers > len(static_all) && len(static_all) > 0 {
+		s_workers = len(static_all)
+	}
+	if len(static_all) > 0 {
+		serr := task.scope((s task.Scope) error => {
+			chunk := (len(static_all) + s_workers - 1) / s_workers
+			for w := i64(0); w < s_workers; w++ {
+				lo := w * chunk
+				hi := lo + chunk
+				if hi > len(static_all) {
+					hi = len(static_all)
+				}
+				if lo >= hi {
+					continue
+				}
+				s.spawn(() error => {
+					copy_buf := make([]u8, 64 * 1024)
+					for i := lo; i < hi; i++ {
+						sf := static_all[i]
+						dst := out_root + "/" + sf.rel_path
+						var ch u64
+						skipped := false
+						if prev != nil {
+							if cs, ok := prev.static_files[sf.rel_path]; ok && cs.size == sf.size && cs.mtime_ns == sf.mtime_ns {
+								ch = cs.content_hash
+								if !write_disk || os.exists(dst) {
+									skipped = true
+								}
+							}
+						}
+						if !skipped {
+							if write_disk {
+								try link_or_copy(sf.abs_path, dst, cfg.copy_static, copy_buf)
+							}
+							// Fast hash only for small/common web assets (css/js/svg/ico) to keep
+							// large binary asset builds O(1) with hardlinks.
+							ext := strings.to_lower(filepath.ext(sf.rel_path))
+							if ext == ".css" || ext == ".js" || ext == ".mjs" || ext == ".svg" {
+								if raw, rerr := os.read_file(sf.abs_path); rerr == nil {
+									ch = hash_bytes(raw)
+								}
+							} else {
+								ch = hash_mix(u64(sf.size) ^ u64(sf.mtime_ns))
+							}
+						}
+						static_work[i] = CachedStatic{
+							rel_path: sf.rel_path,
+							size: sf.size,
+							mtime_ns: sf.mtime_ns,
+							content_hash: ch,
+						}
+						static_skip_flags[i] = skipped
+					}
+					return nil
+				})
+			}
+			return nil
+		})
+		if serr != nil {
+			return BuildResult{}, serr
+		}
+	}
+	for i, sf := range static_all {
+		cs := static_work[i]
+		next_cache.static_files[sf.rel_path] = cs
+		next_cache.outputs[sf.rel_path] = cs.content_hash
+		if cs.content_hash != 0 {
+			asset_hashes[sf.rel_path] = hex64_short(cs.content_hash)
+		}
+		if in_memory {
+			static_map["/" + sf.rel_path] = sf.abs_path
+		}
+		stats.static_files++
+		if static_skip_flags[i] {
+			stats.static_skipped++
+		}
+	}
+	stats.static_ms = elapsed_ms(t_static)
+
+	// Load & hash templates now that asset_hashes are ready for asset_url filter.
+	eng, terr := load_templates(cfg.templates_path(), cfg.base_url, asset_hashes)
+	if terr != nil {
+		return BuildResult{}, terr
+	}
+	for name, h := range eng.dep_hashes {
+		next_cache.templates[name] = h
+	}
+
+	// Phase 3: Parallel front matter + single-pass Markdown compilation (with cache hits).
+	t_parse := time.monotonic_now()
+	records := make([]PageRecord, len(md_files))
+	p_workers := cfg.workers
+	if p_workers < 1 {
+		p_workers = 1
+	}
+	if p_workers > len(md_files) && len(md_files) > 0 {
+		p_workers = len(md_files)
+	}
+	w_hits := make([]i64, p_workers)
+	w_parsed := make([]i64, p_workers)
+
+	if len(md_files) > 0 {
+		perr := task.scope((s task.Scope) error => {
+			chunk := (len(md_files) + p_workers - 1) / p_workers
+			for w := i64(0); w < p_workers; w++ {
+				wid := w
+				lo := wid * chunk
+				hi := lo + chunk
+				if hi > len(md_files) {
+					hi = len(md_files)
+				}
+				if lo >= hi {
+					continue
+				}
+				s.spawn(() error => {
+					md := new_md_scratch()
+					read_buf := make([]u8, 0, 16 * 1024)
+					local_hits := i64(0)
+					local_parsed := i64(0)
+
+					for i := lo; i < hi; i++ {
+						fe := md_files[i]
+						var cc CachedContent
+						hit := false
+						if prev != nil {
+							if old_cc, ok := prev.content[fe.rel_path]; ok && old_cc.size == fe.size && old_cc.mtime_ns == fe.mtime_ns {
+								cc = old_cc
+								hit = true
+							}
+						}
+						var src_hash u64
+						var fm FrontMatter
+						var headings []Heading
+						var first_h1 str
+						var summary str
+						var word_count i64
+						var reading_time i64
+						var body_html []u8
+
+						if hit {
+							src_hash = cc.src_hash
+							fm = cc.meta
+							headings = cc.headings
+							first_h1 = cc.first_h1
+							summary = cc.summary
+							word_count = cc.word_count
+							reading_time = cc.reading_time
+							body_html = cc.body_html
+							local_hits++
+						} else {
+							raw, rerr := read_file_reuse(fe.abs_path, fe.size, read_buf)
+							if rerr != nil {
+								return rerr
+							}
+							read_buf = raw
+							src_hash = hash_bytes(read_buf)
+
+							// Second-chance cache hit if file was touched without changing bytes.
+							if prev != nil {
+								if old_cc, ok := prev.content[fe.rel_path]; ok && old_cc.src_hash == src_hash {
+									fm = old_cc.meta
+									headings = old_cc.headings
+									first_h1 = old_cc.first_h1
+									summary = old_cc.summary
+									word_count = old_cc.word_count
+									reading_time = old_cc.reading_time
+									body_html = old_cc.body_html
+									local_hits++
+									hit = true
+								}
+							}
+							if !hit {
+								src_str := str(read_buf)
+								fm_str, body_str, has_fm, ferr := split_frontmatter(src_str)
+								if ferr != nil {
+									return errors.new(fe.rel_path + ": " + ferr.error())
+								}
+								if has_fm {
+									parsed_fm, pmerr := parse_frontmatter(fm_str, cfg.taxonomies)
+									if pmerr != nil {
+										return errors.new(fe.rel_path + ": " + pmerr.error())
+									}
+									fm = parsed_fm
+								}
+								res := render_markdown(&md, body_str)
+								body_html = make([]u8, res.html_len)
+								_ = copy(body_html, md.out[:res.html_len])
+								headings = res.headings
+								first_h1 = res.first_h1
+								summary = res.summary
+								word_count = res.word_count
+								reading_time = res.reading_time
+								local_parsed++
+							}
+						}
+
+						// Filename metadata & route derivation.
+						base_name := filepath.base(fe.rel_path)
+						base_no_ext := base_name[:len(base_name) - 3]
+						fn_date, fn_slug := parse_filename_meta(base_no_ext)
+						if !fm.has_date && fn_date != "" {
+							fm.date = fn_date
+							fm.has_date = true
+						}
+						is_index, section, slug, url, out_rel := derive_route(fe.rel_path, &fm, fn_slug)
+						title := fm.title
+						if title == "" {
+							title = first_h1
+						}
+						if title == "" {
+							if is_index {
+								if section == "" {
+									title = cfg.title
+								} else {
+									title = humanize_slug(filepath.base(section))
+								}
+							} else {
+								title = humanize_slug(slug)
+							}
+						}
+						if fm.summary != "" {
+							summary = fm.summary
+						} else if fm.description != "" && summary == "" {
+							summary = fm.description
+						}
+
+						records[i] = PageRecord{
+							rel_path: fe.rel_path,
+							abs_path: fe.abs_path,
+							size: fe.size,
+							mtime_ns: fe.mtime_ns,
+							src_hash: src_hash,
+							meta: fm,
+							title: title,
+							slug: slug,
+							section: section,
+							url: url,
+							out_rel: out_rel,
+							is_index: is_index,
+							body_html: body_html,
+							headings: headings,
+							first_h1: first_h1,
+							summary: summary,
+							word_count: word_count,
+							reading_time: reading_time,
+							from_cache: hit,
+						}
+					}
+					w_hits[wid] = local_hits
+					w_parsed[wid] = local_parsed
+					return nil
+				})
+			}
+			return nil
+		})
+		if perr != nil {
+			return BuildResult{}, perr
+		}
+	}
+	for w := i64(0); w < p_workers; w++ {
+		stats.cache_hits += w_hits[w]
+		stats.parsed_pages += w_parsed[w]
+	}
+	stats.parse_ms = elapsed_ms(t_parse)
+
+	// Check if entire site is a warm no-op (zero content/template/static/config/data changes).
+	all_tpl_same := prev != nil && !cfg.clean && !in_memory &&
+		prev.config_hash == next_cache.config_hash &&
+		prev.data_hash == next_cache.data_hash &&
+		len(prev.templates) == len(next_cache.templates) &&
+		len(prev.content) == len(records) &&
+		stats.parsed_pages == 0 &&
+		stats.static_skipped == stats.static_files &&
+		len(prev.static_files) == len(next_cache.static_files)
+	pub_count := i64(0)
+	if all_tpl_same {
+		for _, rec := range records {
+			old_cc, ok := prev.content[rec.rel_path]
+			if !ok || old_cc.mtime_ns != rec.mtime_ns || old_cc.size != rec.size {
+				all_tpl_same = false
+				break
+			}
+			if !rec.is_index && (!rec.meta.draft || cfg.drafts) {
+				pub_count++
+			}
+		}
+	}
+	if all_tpl_same {
+		for name, h := range next_cache.templates {
+			if prev_h, ok := prev.templates[name]; !ok || prev_h != h {
+				all_tpl_same = false
+				break
+			}
+		}
+	}
+	if all_tpl_same && os.exists(out_root + "/index.html") {
+		stats.total_pages = pub_count
+		stats.skipped_writes = len(prev.outputs)
+		next_cache.outputs = prev.outputs
+		stats.total_ms = elapsed_ms(t_total)
+		return BuildResult{
+			stats: stats,
+			cache: next_cache,
+			static_map: static_map,
+		}, nil
+	}
+
+	// Phase 4: Deterministic index assembly, draft filtering, collisions, sections, taxonomies, pagination.
+	t_index := time.monotonic_now()
+	pages := make([]PageRecord, 0, len(records))
+	index_pages := make(map[str]PageRecord) // section ("" = root) -> index PageRecord
+
+	for _, rec := range records {
+		// Store in next cache even for drafts so toggling --drafts stays instant.
+		next_cache.content[rec.rel_path] = CachedContent{
+			rel_path: rec.rel_path,
+			size: rec.size,
+			mtime_ns: rec.mtime_ns,
+			src_hash: rec.src_hash,
+			template_name: rec.meta.template,
+			meta: rec.meta,
+			headings: rec.headings,
+			first_h1: rec.first_h1,
+			summary: rec.summary,
+			word_count: rec.word_count,
+			reading_time: rec.reading_time,
+			body_html: rec.body_html,
+		}
+		if rec.meta.draft && !cfg.drafts {
+			continue
+		}
+		if rec.is_index {
+			index_pages[rec.section] = rec
+		} else {
+			pages = append(pages, rec)
+		}
+	}
+
+	slices.sort_func(pages, compare_pages)
+
+	// Check URL collisions across single pages.
+	seen_urls := make(map[str]str)
+	for i := i64(0); i < len(pages); i++ {
+		u := pages[i].out_rel
+		if other, exists := seen_urls[u]; exists {
+			return BuildResult{}, errors.new("URL collision at /" + u + " between " + other + " and " + pages[i].rel_path)
+		}
+		seen_urls[u] = pages[i].rel_path
+	}
+
+	// Group single pages by section and wire prev/next links via one contiguous
+	// PageLink slice per section (zero per-page heap allocations).
+	by_section := make(map[str][]i64)
+	section_names := make([]str, 0, 8)
+	for i := i64(0); i < len(pages); i++ {
+		sec := pages[i].section
+		if _, ok := by_section[sec]; !ok {
+			section_names = append(section_names, sec)
+		}
+		by_section[sec] = append(by_section[sec], i)
+	}
+	// Also include sections that only have an index.md.
+	for sec, _ := range index_pages {
+		if sec != "" {
+			if _, ok := by_section[sec]; !ok {
+				section_names = append(section_names, sec)
+				by_section[sec] = nil
+			}
+		}
+	}
+	slices.sort_func(section_names, (a str, b str) i64 => strings.compare(a, b))
+
+	section_links := make(map[str][]PageLink)
+	for _, sec := range section_names {
+		idxs := by_section[sec]
+		if len(idxs) == 0 {
+			continue
+		}
+		s_items := make([]PageLink, len(idxs))
+		for k := i64(0); k < len(idxs); k++ {
+			s_items[k] = page_to_link(&pages[idxs[k]])
+		}
+		section_links[sec] = s_items
+		for k := i64(0); k < len(idxs); k++ {
+			pi := idxs[k]
+			if k > 0 {
+				pages[pi].next = &s_items[k - 1]
+			}
+			if k + 1 < len(idxs) {
+				pages[pi].prev = &s_items[k + 1]
+			}
+		}
+	}
+
+	// Resolve templates for single pages.
+	for i := i64(0); i < len(pages); i++ {
+		tname, terr2 := eng.lookup(pages[i].meta.template, pages[i].section, "single")
+		if terr2 != nil {
+			return BuildResult{}, errors.new(pages[i].rel_path + ": " + terr2.error())
+		}
+		pages[i].template_name = tname
+	}
+
+	// Build taxonomy maps.
+	tax_buckets := make(map[str]map[str][]PageLink)
+	tax_display := make(map[str]map[str]str)
+	for _, tax := range cfg.taxonomies {
+		tax_buckets[tax] = make(map[str][]PageLink)
+		tax_display[tax] = make(map[str]str)
+	}
+	all_links := make([]PageLink, 0, len(pages))
+	for i := i64(0); i < len(pages); i++ {
+		lnk := page_to_link(&pages[i])
+		all_links = append(all_links, lnk)
+		for _, tax := range cfg.taxonomies {
+			vals := get_tax_values(&pages[i].meta, tax)
+			for _, v := range vals {
+				sl := slugify(v)
+				if sl == "" {
+					continue
+				}
+				tax_buckets[tax][sl] = append(tax_buckets[tax][sl], lnk)
+				if _, exists := tax_display[tax][sl]; !exists {
+					tax_display[tax][sl] = v
+				}
+			}
+		}
+	}
+
+	// Build SiteCtx section links & tag links.
+	sec_links := make([]PageLink, 0, len(section_names))
+	for _, sec := range section_names {
+		if sec == "" {
+			continue
+		}
+		t := humanize_slug(filepath.base(sec))
+		if idx_rec, ok := index_pages[sec]; ok && idx_rec.title != "" {
+			t = idx_rec.title
+		}
+		sec_links = append(sec_links, PageLink{title: t, url: "/" + sec + "/", section: sec})
+	}
+	var tag_links []TaxLink
+	if tb, ok := tax_buckets["tags"]; ok {
+		for sl, list := range tb {
+			disp := tax_display["tags"][sl] or sl
+			tag_links = append(tag_links, TaxLink{
+				name: disp,
+				slug: sl,
+				url: "/tags/" + sl + "/",
+				count: len(list),
+			})
+		}
+		slices.sort_func(tag_links, (a TaxLink, b TaxLink) i64 => {
+			if a.count != b.count {
+				if b.count > a.count {
+					return 1
+				}
+				return -1
+			}
+			return strings.compare(a.slug, b.slug)
+		})
+	}
+
+	site_ctx := SiteCtx{
+		title: cfg.title,
+		base_url: cfg.base_url,
+		description: cfg.description,
+		language: cfg.language,
+		data: data_val,
+		sections: sec_links,
+		tags: tag_links,
+		year: current_year_str(),
+	}
+
+	// Build list jobs: home, each section, each taxonomy & term.
+	var lists []ListJob
+
+	// Home page (/).
+	home_title := cfg.title
+	home_desc := cfg.description
+	var home_body []u8
+	var home_params map[str]template.Value
+	home_explicit := ""
+	if hrec, ok := index_pages[""]; ok {
+		home_title = hrec.title
+		if hrec.meta.description != "" {
+			home_desc = hrec.meta.description
+		}
+		home_body = hrec.body_html
+		home_params = hrec.meta.params
+		home_explicit = hrec.meta.template
+	}
+	home_tpl, hterr := eng.lookup(home_explicit, "", "index")
+	if hterr != nil {
+		return BuildResult{}, hterr
+	}
+	home_jobs := paginate_jobs("/", "index", home_title, "", home_desc, home_body, home_params, home_tpl, all_links, cfg.paginate)
+	lists = append(lists, ...home_jobs)
+
+	// Section list pages (/<section>/).
+	for _, sec := range section_names {
+		if sec == "" {
+			continue
+		}
+		sec_title := humanize_slug(filepath.base(sec))
+		sec_desc := ""
+		var sec_body []u8
+		var sec_params map[str]template.Value
+		sec_explicit := ""
+		if irec, ok := index_pages[sec]; ok {
+			sec_title = irec.title
+			sec_desc = irec.meta.description
+			sec_body = irec.body_html
+			sec_params = irec.meta.params
+			sec_explicit = irec.meta.template
+		}
+		sec_tpl, sterr := eng.lookup(sec_explicit, sec, "list")
+		if sterr != nil {
+			return BuildResult{}, sterr
+		}
+		s_items := section_links[sec] or nil
+		s_jobs := paginate_jobs("/" + sec + "/", "section", sec_title, sec, sec_desc, sec_body, sec_params, sec_tpl, s_items, cfg.paginate)
+		lists = append(lists, ...s_jobs)
+	}
+
+	// Taxonomy index + term pages (/<tax>/, /<tax>/<slug>/).
+	for _, tax := range cfg.taxonomies {
+		tb := tax_buckets[tax]
+		if len(tb) == 0 {
+			continue
+		}
+		tax_tpl, tterr := eng.lookup("", tax, "list")
+		if tterr != nil {
+			return BuildResult{}, tterr
+		}
+		term_slugs := make([]str, 0, len(tb))
+		for sl, _ := range tb {
+			term_slugs = append(term_slugs, sl)
+		}
+		slices.sort_func(term_slugs, (a str, b str) i64 => strings.compare(a, b))
+
+		tax_overview := make([]PageLink, 0, len(term_slugs))
+		for _, sl := range term_slugs {
+			disp := tax_display[tax][sl] or sl
+			t_items := tb[sl]
+			slices.sort_func(t_items, compare_links)
+			tax_overview = append(tax_overview, PageLink{
+				title: disp,
+				url: "/" + tax + "/" + sl + "/",
+				section: tax,
+				weight: len(t_items),
+			})
+			t_jobs := paginate_jobs(
+				"/" + tax + "/" + sl + "/",
+				"term",
+				disp,
+				tax,
+				"",
+				nil,
+				nil,
+				tax_tpl,
+				t_items,
+				cfg.paginate,
+			)
+			lists = append(lists, ...t_jobs)
+		}
+		lists = append(lists, ListJob{
+			kind: "taxonomy",
+			title: humanize_slug(tax),
+			section: tax,
+			url: "/" + tax + "/",
+			out_rel: tax + "/index.html",
+			template_name: tax_tpl,
+			pages: tax_overview,
+			pagination: PaginatorCtx{page: 1, total_pages: 1},
+			page_num: 1,
+		})
+	}
+
+	// Pre-compile every referenced template ONCE on the main thread before parallel rendering.
+	for i := i64(0); i < len(pages); i++ {
+		_, cerr := eng.compile_page(pages[i].template_name)
+		if cerr != nil {
+			return BuildResult{}, cerr
+		}
+	}
+	for i := i64(0); i < len(lists); i++ {
+		_, cerr := eng.compile_list(lists[i].template_name)
+		if cerr != nil {
+			return BuildResult{}, cerr
+		}
+	}
+	stats.index_ms = elapsed_ms(t_index)
+	stats.total_pages = len(pages)
+
+	// Phase 5: Parallel bytecode render & smart disk/memory emit.
+	t_render := time.monotonic_now()
+	var prev_outputs map[str]u64
+	if prev != nil && !cfg.clean {
+		prev_outputs = prev.outputs
+	}
+	var mem_files map[str]MemResp
+	if in_memory {
+		mem_files = make(map[str]MemResp)
+	}
+	rstats, rerr := render_and_emit(
+		cfg,
+		eng,
+		&site_ctx,
+		pages,
+		lists,
+		prev_outputs,
+		next_cache.outputs,
+		mem_files,
+		in_memory,
+		write_disk,
+		dc,
+	)
+	if rerr != nil {
+		return BuildResult{}, rerr
+	}
+	stats.rendered_pages = rstats.rendered_pages
+	stats.rendered_lists = rstats.rendered_lists
+	stats.written_files = rstats.written_files
+	stats.skipped_writes = rstats.skipped_writes
+	stats.render_ms = elapsed_ms(t_render)
+
+	// Prune stale outputs from previous build.
+	if write_disk && prev != nil && !cfg.clean {
+		stats.pruned_files = prune_stale(out_root, prev.outputs, next_cache.outputs)
+	}
+
+	if write_disk {
+		_ = save_cache(cfg.cache_path(), &next_cache)
+	}
+
+	stats.total_ms = elapsed_ms(t_total)
+	return BuildResult{
+		stats: stats,
+		cache: next_cache,
+		mem_files: mem_files,
+		static_map: static_map,
+	}, nil
+}

@@ -1,0 +1,408 @@
+import (
+	"encoding/json"
+	"encoding/toml"
+	"errors"
+	"html/template"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+)
+
+pub type PageLink struct {
+	pub title        str
+	pub url          str
+	pub date         str
+	pub summary      str
+	pub tags         []str
+	pub section      str
+	pub reading_time i64
+	pub weight       i64
+}
+
+pub type TaxLink struct {
+	pub name  str
+	pub slug  str
+	pub url   str
+	pub count i64
+}
+
+pub type SiteCtx struct {
+	pub title       str
+	pub base_url    str
+	pub description str
+	pub language    str
+	pub data        template.Value
+	pub sections    []PageLink
+	pub tags        []TaxLink
+	pub year        str
+}
+
+pub type PageCtx struct {
+	pub title        str
+	pub date         str
+	pub updated      str
+	pub slug         str
+	pub url          str
+	pub permalink    str
+	pub section      str
+	pub summary      str
+	pub description  str
+	pub content      template.HTML
+	pub tags         []str
+	pub categories   []str
+	pub headings     []Heading
+	pub word_count   i64
+	pub reading_time i64
+	pub draft        bool
+	pub weight       i64
+	pub prev         *PageLink
+	pub next         *PageLink
+	pub params       template.Value
+	pub site         SiteCtx
+}
+
+pub type PaginatorCtx struct {
+	pub page        i64
+	pub total_pages i64
+	pub prev_url    str
+	pub next_url    str
+	pub has_prev    bool
+	pub has_next    bool
+}
+
+pub type ListCtx struct {
+	pub title       str
+	pub url         str
+	pub permalink   str
+	pub section     str
+	pub description str
+	pub content     template.HTML
+	pub pages       []PageLink
+	pub pagination  PaginatorCtx
+	pub kind        str
+	pub params      template.Value
+	pub site        SiteCtx
+}
+
+pub type TemplateEngine struct {
+	pub sources        map[str]str
+	pub content_hashes map[str]u64
+	pub dep_hashes     map[str]u64
+	pub deps           map[str][]str
+	pub loader         *template.Loader
+	pub page_tpls      map[str]*template.Template<PageCtx>
+	pub list_tpls      map[str]*template.Template<ListCtx>
+}
+
+// Extracts static {% extends "..." %} and {% include "..." %} template references.
+fn extract_template_deps(name str, src str) []str {
+	var deps []str
+	p := i64(0)
+	n := len(src)
+	for p < n {
+		open := strings.index(src[p:], "{%")
+		if open < 0 {
+			break
+		}
+		tag_s := p + open + 2
+		close := strings.index(src[tag_s:], "%}")
+		if close < 0 {
+			break
+		}
+		inside := strings.trim_space(src[tag_s:tag_s + close])
+		p = tag_s + close + 2
+		// Handle optional whitespace-trim dashes: {%- ... -%}
+		if strings.has_prefix(inside, "-") {
+			inside = strings.trim_space(inside[1:])
+		}
+		if strings.has_suffix(inside, "-") {
+			inside = strings.trim_space(inside[:len(inside) - 1])
+		}
+		kw := ""
+		rest := ""
+		if strings.has_prefix(inside, "extends") {
+			kw = "extends"
+			rest = strings.trim_space(inside[7:])
+		} else if strings.has_prefix(inside, "include") {
+			kw = "include"
+			rest = strings.trim_space(inside[7:])
+		}
+		if kw != "" && len(rest) >= 2 {
+			q := rest[0]
+			if q == '"' || q == '\'' {
+				end_q := strings.index_byte(rest[1:], q)
+				if end_q > 0 {
+					target := rest[1:1 + end_q]
+					resolved := resolve_tpl_ref(name, target)
+					if !slices.contains(deps, resolved) {
+						deps = append(deps, resolved)
+					}
+				}
+			}
+		}
+	}
+	return deps
+}
+
+fn resolve_tpl_ref(from_name str, target str) str {
+	clean := strings.trim_prefix(target, "./")
+	if !strings.has_prefix(target, "./") && !strings.has_prefix(target, "../") {
+		return clean
+	}
+	dir := filepath.dir(from_name)
+	if dir == "." || dir == "" {
+		return filepath.clean(target)
+	}
+	return filepath.to_slash(filepath.clean(filepath.join(dir, target)))
+}
+
+fn compute_dep_hash(
+	name str,
+	content_hashes map[str]u64,
+	deps map[str][]str,
+	memo map[str]u64,
+	visiting map[str]bool,
+) u64 {
+	if h, ok := memo[name]; ok {
+		return h
+	}
+	if visiting[name] or false {
+		return 0
+	}
+	visiting[name] = true
+	h := content_hashes[name] or u64(0)
+	if dlist, ok := deps[name]; ok {
+		// Sort deterministically so hash is stable across runs.
+		sorted := slices.clone(dlist)
+		slices.sort_func(sorted, (a str, b str) i64 => strings.compare(a, b))
+		for _, dep := range sorted {
+			dh := compute_dep_hash(dep, content_hashes, deps, memo, visiting)
+			h = hash_mix(h ^ hash_str(dep) ^ dh)
+		}
+	}
+	delete(visiting, name)
+	memo[name] = h
+	return h
+}
+
+var month_names [12]str = [12]str{"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"}
+
+fn format_date_human(s str) str {
+	if len(s) < 10 || s[4] != '-' || s[7] != '-' {
+		return s
+	}
+	year := s[:4]
+	m := i64(s[5] - '0') * 10 + i64(s[6] - '0')
+	d := i64(s[8] - '0') * 10 + i64(s[9] - '0')
+	if m < 1 || m > 12 || d < 1 || d > 31 {
+		return s
+	}
+	return month_names[m - 1] + " " + int_to_str(d) + ", " + year
+}
+
+fn format_date_rfc3339(s str) str {
+	if len(s) == 10 && s[4] == '-' && s[7] == '-' {
+		return s + "T00:00:00Z"
+	}
+	return s
+}
+
+pub fn load_templates(tpl_dir str, base_url str, asset_hashes map[str]str) (*TemplateEngine, error) {
+	eng := new(TemplateEngine)
+	eng.sources = make(map[str]str)
+	eng.content_hashes = make(map[str]u64)
+	eng.dep_hashes = make(map[str]u64)
+	eng.deps = make(map[str][]str)
+	eng.page_tpls = make(map[str]*template.Template<PageCtx>)
+	eng.list_tpls = make(map[str]*template.Template<ListCtx>)
+
+	if !os.exists(tpl_dir) {
+		return nil, errors.new("templates directory not found: " + tpl_dir)
+	}
+	files, err := walk_tree(tpl_dir, 1)
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range files {
+		raw, rerr := os.read_file(f.abs_path)
+		if rerr != nil {
+			return nil, rerr
+		}
+		src := str(raw)
+		eng.sources[f.rel_path] = src
+		eng.content_hashes[f.rel_path] = hash_bytes(raw)
+		eng.deps[f.rel_path] = extract_template_deps(f.rel_path, src)
+	}
+	visiting := make(map[str]bool)
+	for name, _ := range eng.sources {
+		_ = compute_dep_hash(name, eng.content_hashes, eng.deps, eng.dep_hashes, visiting)
+	}
+
+	eng.loader = template.new_map_loader(eng.sources)
+	eng.loader.add_str_filter("slug", slugify)
+	eng.loader.add_str_filter("date_human", format_date_human)
+	eng.loader.add_str_filter("date_rfc3339", format_date_rfc3339)
+	eng.loader.add_str_filter("abs_url", (p str) str => {
+		if strings.has_prefix(p, "http://") || strings.has_prefix(p, "https://") {
+			return p
+		}
+		if base_url == "" {
+			return p
+		}
+		if strings.has_prefix(p, "/") {
+			return base_url + p
+		}
+		return base_url + "/" + p
+	})
+	eng.loader.add_str_filter("asset_url", (p str) str => {
+		clean := p
+		if !strings.has_prefix(clean, "/") {
+			clean = "/" + clean
+		}
+		if asset_hashes != nil {
+			if hv, ok := asset_hashes[strings.trim_prefix(clean, "/")]; ok {
+				return clean + "?v=" + hv
+			}
+		}
+		return clean
+	})
+	eng.loader.add_int_filter("reading_label", (n i64) str => {
+		if n <= 1 {
+			return "1 min read"
+		}
+		return int_to_str(n) + " min read"
+	})
+	return eng, nil
+}
+
+pub fn (eng *TemplateEngine) exists(name str) bool {
+	_, ok := eng.sources[name]
+	return ok
+}
+
+// Baffin's 3-line template lookup rule:
+// 1. Explicit front-matter template wins.
+// 2. For home ("index"), check index.html then list.html.
+// 3. Walk up section path checking <section>/<kind>.html, falling back to <kind>.html.
+pub fn (eng *TemplateEngine) lookup(explicit str, section str, kind str) (str, error) {
+	if explicit != "" {
+		clean := strings.trim_prefix(explicit, "./")
+		if eng.exists(clean) {
+			return clean, nil
+		}
+		return "", errors.new("template not found: " + clean)
+	}
+	if kind == "index" {
+		if eng.exists("index.html") {
+			return "index.html", nil
+		}
+		if eng.exists("list.html") {
+			return "list.html", nil
+		}
+		return "", errors.new("missing templates/index.html (or templates/list.html)")
+	}
+	cur := section
+	for cur != "" {
+		cand := cur + "/" + kind + ".html"
+		if eng.exists(cand) {
+			return cand, nil
+		}
+		slash := strings.last_index_byte(cur, '/')
+		if slash < 0 {
+			break
+		}
+		cur = cur[:slash]
+	}
+	fallback := kind + ".html"
+	if eng.exists(fallback) {
+		return fallback, nil
+	}
+	return "", errors.new("missing template: templates/" + fallback)
+}
+
+pub fn (eng *TemplateEngine) compile_page(name str) (*template.Template<PageCtx>, error) {
+	if t, ok := eng.page_tpls[name]; ok {
+		return t, nil
+	}
+	t := try eng.loader.compile<PageCtx>(name)
+	eng.page_tpls[name] = t
+	return t, nil
+}
+
+pub fn (eng *TemplateEngine) compile_list(name str) (*template.Template<ListCtx>, error) {
+	if t, ok := eng.list_tpls[name]; ok {
+		return t, nil
+	}
+	t := try eng.loader.compile<ListCtx>(name)
+	eng.list_tpls[name] = t
+	return t, nil
+}
+
+fn json_to_tpl_value(v json.Value) template.Value {
+	switch v.kind {
+	case .null:
+		return template.Value.null
+	case .bool:
+		return template.Value.bool(v.b)
+	case .number:
+		iv := i64(v.num)
+		if f64(iv) == v.num {
+			return template.Value.int(iv)
+		}
+		return template.Value.float(v.num)
+	case .string:
+		return template.Value.str(v.s)
+	case .array:
+		out := make([]template.Value, 0, len(v.arr))
+		for _, it := range v.arr {
+			out = append(out, json_to_tpl_value(it))
+		}
+		return template.Value.list(out)
+	case .object:
+		m := make(map[str]template.Value)
+		for k, val := range v.obj {
+			m[k] = json_to_tpl_value(val)
+		}
+		return template.Value.obj(m)
+	}
+}
+
+pub fn load_data_dir(data_dir str) (template.Value, u64, error) {
+	if !os.exists(data_dir) {
+		return template.Value.obj(make(map[str]template.Value)), 0, nil
+	}
+	files, err := walk_tree(data_dir, 1)
+	if err != nil {
+		return template.Value.null, 0, err
+	}
+	slices.sort_func(files, (a FileEntry, b FileEntry) i64 => strings.compare(a.rel_path, b.rel_path))
+	root := make(map[str]template.Value)
+	combined_hash := u64(0)
+	for _, f := range files {
+		ext := strings.to_lower(filepath.ext(f.rel_path))
+		if ext != ".toml" && ext != ".json" {
+			continue
+		}
+		raw, rerr := os.read_file(f.abs_path)
+		if rerr != nil {
+			return template.Value.null, 0, rerr
+		}
+		combined_hash = hash_mix(combined_hash ^ hash_str(f.rel_path) ^ hash_bytes(raw))
+		key := strings.trim_suffix(filepath.base(f.rel_path), filepath.ext(f.rel_path))
+		if ext == ".toml" {
+			tv := try toml.parse(raw)
+			root[key] = toml_to_tpl_value(tv)
+		} else {
+			jv := try json.parse(raw)
+			root[key] = json_to_tpl_value(jv)
+		}
+	}
+	return template.Value.obj(root), combined_hash, nil
+}
+
+pub fn current_year_str() str {
+	y, _, _ := time.now().utc_date()
+	return int_to_str(y)
+}
