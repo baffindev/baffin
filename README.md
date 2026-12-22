@@ -79,3 +79,7 @@ Measured against **Hugo v0.170.1** on Linux x86-64 (16 logical CPUs) with matchi
 ## Documentation
 
 Full documentation lives in [`docs/`](docs/) and is built with Baffin itself.
+
+## License
+
+Baffin is available under the [MIT License](LICENSE).

@@ -54,6 +54,7 @@ jobs:
           mkdir -p "$pkg_dir"
           baf build . --optimized --strip -o "$pkg_dir/baffin"
           chmod 755 "$pkg_dir/baffin"
+          cp LICENSE "$pkg_dir/LICENSE"
 
           got_version="$("$pkg_dir/baffin" version)"
           echo "$got_version"
