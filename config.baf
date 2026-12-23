@@ -13,9 +13,9 @@ pub type ConfigFile struct {
 	pub language    str
 	pub content     str
 	pub templates   str
-	@toml.Field{name: "static"}
+	@toml.rename("static")
 	pub static_dir  str
-	@toml.Field{name: "data"}
+	@toml.rename("data")
 	pub data_dir    str
 	pub out         str
 	pub taxonomies  []str
@@ -23,9 +23,9 @@ pub type ConfigFile struct {
 	pub static_mode str
 	pub rss         bool
 	pub sitemap     bool
-	@toml.Field{skip: true}
+	@toml.skip()
 	pub has_rss     bool
-	@toml.Field{skip: true}
+	@toml.skip()
 	pub has_sitemap bool
 }
 
